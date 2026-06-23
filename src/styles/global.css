@@ -1,0 +1,88 @@
+:root {
+  /* ─── Light Mode (Primary) ─── */
+  --bg: #F3F6F8;
+  --bg-elev: #FAFBFC;
+  --bg-card: #FFFFFF;
+  --border: #DDE5EA;
+  --border-strong: #C9D4DD;
+  --text: #111827;
+  --text-dim: #667085;
+  --text-faint: #98A2B3;
+  --accent: #2563EB;
+  --accent-light: #EAF2FF;
+  --ok: #059669;
+  --ok-light: #E7F8F0;
+  --warn: #D97706;
+  --warn-light: #FEF3C7;
+  --err: #DC2626;
+  --err-light: #FEE2E2;
+  --radius: 14px;
+  --radius-sm: 9px;
+  --radius-lg: 16px;
+  --shadow: 0 10px 24px rgba(15, 23, 42, 0.045);
+  --shadow-sm: 0 4px 14px rgba(15, 23, 42, 0.035);
+  --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", "SF Mono", Consolas, monospace;
+  --sans: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  /* Titlebar */
+  --titlebar-h: 38px;
+  /* Charts */
+  --chart-track: #E3EAF0;
+  --chart-grid: #EAF0F5;
+  --tooltip-bg: #FFFFFF;
+  --chart-bar-w: 5px;
+}
+
+:root[data-theme="dark"] {
+  --bg: #111315;
+  --bg-elev: #171A1D;
+  --bg-card: #1C2024;
+  --border: #2A3036;
+  --border-strong: #3A424A;
+  --text: #E8EDF2;
+  --text-dim: #9AA4AF;
+  --text-faint: #64707C;
+  --accent: #3B82F6;
+  --accent-light: #172B45;
+  --ok: #10B981;
+  --ok-light: #0B3328;
+  --warn: #F59E0B;
+  --warn-light: #78350F;
+  --err: #EF4444;
+  --err-light: #7F1D1D;
+  --radius: 14px;
+  --radius-sm: 9px;
+  --radius-lg: 16px;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.12);
+  --chart-track: #303841;
+  --chart-grid: #252C33;
+  --tooltip-bg: #1C2024;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root { height: 100%; overflow: hidden; }
+
+body {
+  font-family: var(--sans);
+  background: transparent;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+button { font-family: inherit; cursor: pointer; border: none; background: none; color: inherit; }
+input { font-family: var(--mono); }
+
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}

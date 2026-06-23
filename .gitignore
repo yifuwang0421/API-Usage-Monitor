@@ -1,0 +1,57 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Vite
+.vite/
+
+# TypeScript
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# --- Tauri / Rust ---
+# Cargo build artifacts
+src-tauri/target/
+
+# Tauri generated schemas (regenerated on build)
+src-tauri/gen/
+
+# Cargo lock is kept for binary apps; uncomment to ignore for libraries
+# src-tauri/Cargo.lock
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# --- Editors / IDEs ---
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+
+# --- Agent / tooling caches ---
+.claude/
+.agents/
