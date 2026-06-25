@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { UsageSnapshot, AppConfig, Vendor } from "./types";
+import type { UsageSnapshot, AppConfig, ConfigChange, Vendor } from "./types";
 
 // ===== 调用 Rust 命令 =====
 
@@ -8,14 +8,13 @@ export async function getConfig(): Promise<AppConfig> {
   return invoke<AppConfig>("get_config");
 }
 
-export async function saveConfig(config: AppConfig): Promise<void> {
-  // 保存配置（非敏感）。api_key 字段由后端单独写入 keyring，不落盘 config.json
-  await invoke("save_config", { config });
+export async function updateConfig(change: ConfigChange): Promise<AppConfig> {
+  return invoke<AppConfig>("update_config", { change });
 }
 
 /** 仅持久化主页厂商卡片自定义排序（只写文件，不重启调度器/不刷新厂商）。 */
-export async function saveVendorOrder(order: Vendor[]): Promise<void> {
-  await invoke("save_vendor_order", { order });
+export async function saveVendorOrder(order: Vendor[]): Promise<AppConfig> {
+  return invoke<AppConfig>("save_vendor_order", { order });
 }
 
 export async function saveApiKey(vendor: Vendor, key: string): Promise<void> {
@@ -30,16 +29,20 @@ export async function hasApiKey(vendor: Vendor): Promise<boolean> {
   return invoke<boolean>("has_api_key", { vendor });
 }
 
-export async function getApiKey(vendor: Vendor): Promise<string | null> {
-  return invoke<string | null>("get_api_key", { vendor });
-}
-
 export async function refreshAll(): Promise<void> {
   await invoke("refresh_all");
 }
 
+export async function refreshVendor(vendor: Vendor): Promise<void> {
+  await invoke("refresh_vendor", { vendor });
+}
+
 export async function getAllSnapshots(): Promise<UsageSnapshot[]> {
   return invoke<UsageSnapshot[]>("get_all_snapshots");
+}
+
+export async function flushWindowState(): Promise<void> {
+  await invoke("flush_window_state");
 }
 
 // 检测 OAuth 登录文件是否存在（Anthropic / OpenAI）
@@ -88,12 +91,18 @@ export function onUsageUpdate(
 
 /** usage_token 捕获成功 */
 export function onUsageTokenCaptured(
-  cb: (token: string) => void
+  cb: () => void
 ): Promise<UnlistenFn> {
-  return listen<string>("usage-token-captured", (e) => cb(e.payload));
+  return listen("usage-token-captured", () => cb());
 }
 
 /** usage_token 同步结束（超时/用户关闭） */
 export function onUsageSyncEnded(cb: () => void): Promise<UnlistenFn> {
   return listen("usage-sync-ended", () => cb());
+}
+
+export function onUsageTokenCaptureFailed(
+  cb: (message: string) => void
+): Promise<UnlistenFn> {
+  return listen<string>("usage-token-capture-failed", (e) => cb(e.payload));
 }

@@ -1,5 +1,8 @@
 use async_trait::async_trait;
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
 use crate::cache;
 use crate::models::{DailyUsage, Metric, MetricKind, Status, UsageSnapshot, Vendor};
 use crate::proxy;
@@ -70,6 +73,98 @@ struct ActivityItem {
     reasoning_tokens: f64,
 }
 
+const OPENROUTER_REQUEST_ATTEMPTS: usize = 2;
+
+async fn fetch_endpoint<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    key: &str,
+    endpoint: &str,
+) -> Result<T, String> {
+    let url = format!("https://openrouter.ai/api/v1/{endpoint}");
+    let mut last_error = String::new();
+
+    for attempt in 0..OPENROUTER_REQUEST_ATTEMPTS {
+        match client.get(&url).bearer_auth(key).send().await {
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    let retryable =
+                        status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                    let body = response.text().await.unwrap_or_default();
+                    let body = body.chars().take(160).collect::<String>();
+                    last_error = if endpoint == "activity"
+                        && status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        "HTTP 403（每日明细需要 OpenRouter Management Key）".into()
+                    } else if body.is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        format!("HTTP {status}: {body}")
+                    };
+
+                    if retryable && attempt + 1 < OPENROUTER_REQUEST_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    return Err(last_error);
+                }
+
+                match response.json::<T>().await {
+                    Ok(body) => return Ok(body),
+                    Err(error) => {
+                        last_error = format!("响应解析失败: {error}");
+                        if attempt + 1 < OPENROUTER_REQUEST_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            continue;
+                        }
+                        return Err(last_error);
+                    }
+                }
+            }
+            Err(error) => {
+                last_error = format!("请求失败: {error}");
+                if attempt + 1 < OPENROUTER_REQUEST_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+        }
+    }
+
+    Err(last_error)
+}
+
+fn cached_metrics(snapshot: Option<&UsageSnapshot>, keys: &[&str]) -> Vec<Metric> {
+    snapshot
+        .map(|snapshot| {
+            snapshot
+                .metrics
+                .iter()
+                .filter(|metric| keys.contains(&metric.key.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn merge_metric_section(
+    fresh: Result<Vec<Metric>, String>,
+    cached: Option<&UsageSnapshot>,
+    keys: &[&str],
+    endpoint: &str,
+    errors: &mut Vec<String>,
+) -> (Vec<Metric>, bool) {
+    match fresh {
+        Ok(metrics) => (metrics, false),
+        Err(error) => {
+            log::warn!("[Openrouter] /{endpoint} {error}");
+            errors.push(format!("/{endpoint}: {error}"));
+            let fallback = cached_metrics(cached, keys);
+            let used_cache = !fallback.is_empty();
+            (fallback, used_cache)
+        }
+    }
+}
+
 /// 将 /activity 明细按日聚合为最近 30 天每日用量（供柱状图）
 /// OpenRouter 的 /activity 返回账户全部历史明细（不支持按时间范围过滤），
 /// 这里取最近 30 天，避免本月无用量时图表为空。
@@ -128,155 +223,228 @@ impl Provider for OpenRouterProvider {
         };
 
         let client = proxy::build_client();
+        let cached = cache::read_cache(&v);
 
-        // 并发拉取三个端点；/activity 仅 management key 可访问，普通 key 会 403（graceful 跳过）
-        let credits_fut = client
-            .get("https://openrouter.ai/api/v1/credits")
-            .bearer_auth(&key)
-            .send();
-        let key_fut = client
-            .get("https://openrouter.ai/api/v1/key")
-            .bearer_auth(&key)
-            .send();
-        let activity_fut = client
-            .get("https://openrouter.ai/api/v1/activity")
-            .bearer_auth(&key)
-            .send();
+        // 三个端点并行请求；每个端点独立重试，并在失败时仅回退自己的缓存分区。
+        let credits_fut = fetch_endpoint::<CreditsResp>(&client, &key, "credits");
+        let key_fut = fetch_endpoint::<KeyResp>(&client, &key, "key");
+        let activity_fut = fetch_endpoint::<ActivityResp>(&client, &key, "activity");
 
         let (credits_res, key_res, activity_res) = tokio::join!(credits_fut, key_fut, activity_fut);
 
-        let credits = match credits_res {
-            Ok(r) => match r.json::<CreditsResp>().await {
-                Ok(b) => b.data,
-                Err(e) => {
-                    log::error!("[{v:?}] /credits 解析失败: {e:?}");
-                    None
-                }
-            },
-            Err(e) => {
-                log::error!("[{v:?}] /credits 请求失败: {e:?}");
-                None
-            }
-        };
-        let keydata = match key_res {
-            Ok(r) => match r.json::<KeyResp>().await {
-                Ok(b) => b.data,
-                Err(e) => {
-                    log::error!("[{v:?}] /key 解析失败: {e:?}");
-                    None
-                }
-            },
-            Err(e) => {
-                log::error!("[{v:?}] /key 请求失败: {e:?}");
-                None
-            }
-        };
+        let credits_metrics = credits_res
+            .and_then(|body| body.data.ok_or_else(|| "响应缺少 data".to_string()))
+            .map(|credits| {
+                // 账户余额 = 充值总额 - 累计消耗（来自 /credits），单位美元
+                // key 对齐 DeepSeek 的 "total"，便于前端复用余额/消耗双卡片布局
+                let remaining = (credits.total_credits - credits.total_usage).max(0.0);
+                cache::append_history(&v, "total", remaining);
+                let trend = cache::read_history(&v, "total", 24);
+                vec![Metric {
+                    key: "total".into(),
+                    display_name: "账户余额".into(),
+                    kind: MetricKind::Balance {
+                        amount: remaining,
+                        currency: "USD".into(),
+                    },
+                    resets_at: None,
+                    category: None,
+                    trend,
+                }]
+            });
 
-        // /activity：仅 management key 可访问；403/其它失败时静默跳过（不影响余额/消耗卡片）
-        let daily_usage = match activity_res {
-            Ok(r) => {
-                let status = r.status();
-                if status.as_u16() == 403 {
-                    log::info!("[{v:?}] /activity 返回 403：需 management key 才能获取每日明细");
-                    None
-                } else if !status.is_success() {
-                    log::warn!("[{v:?}] /activity HTTP {status}，跳过每日明细");
-                    None
-                } else {
-                    match r.json::<ActivityResp>().await {
-                        Ok(body) => {
-                            let du = build_daily_usage(&body.data);
-                            if du.is_empty() {
-                                log::info!("[{v:?}] /activity 近 30 天无每日数据");
-                            }
-                            if du.is_empty() { None } else { Some(du) }
-                        }
-                        Err(e) => {
-                            log::error!("[{v:?}] /activity 解析失败: {e:?}");
-                            None
-                        }
+        let key_metrics = key_res
+            .and_then(|body| body.data.ok_or_else(|| "响应缺少 data".to_string()))
+            .map(|k| {
+                let mut metrics = Vec::new();
+                // 本月消耗（来自 /key 的 usage_monthly），单位美元
+                // key 对齐 DeepSeek 的 "total_cost"，前端双卡片布局复用
+                // usage_monthly 可能为 null（API 有时返回 null 而非 0），此时仍展示卡片。
+                let monthly = k.usage_monthly.unwrap_or(0.0);
+                cache::append_history(&v, "total_cost", monthly);
+                let trend = cache::read_history(&v, "total_cost", 24);
+                metrics.push(Metric {
+                    key: "total_cost".into(),
+                    display_name: "本月消耗".into(),
+                    kind: MetricKind::Amount {
+                        used: monthly,
+                        limit: 0.0,
+                        unit: "$".into(),
+                    },
+                    resets_at: None,
+                    category: None,
+                    trend,
+                });
+
+                // key 限额（若该 key 设置了消费上限，作为附加指标保留）
+                if let (Some(limit), Some(remaining)) = (k.limit, k.limit_remaining) {
+                    if limit > 0.0 {
+                        let used_pct =
+                            ((limit - remaining) / limit * 100.0).clamp(0.0, 100.0);
+                        cache::append_history(&v, "limit_pct", used_pct);
+                        let trend = cache::read_history(&v, "limit_pct", 24);
+                        metrics.push(Metric {
+                            key: "limit".into(),
+                            display_name: "key 限额".into(),
+                            kind: MetricKind::Percentage { used_pct },
+                            resets_at: None,
+                            category: None,
+                            trend,
+                        });
                     }
                 }
+                metrics
+            });
+
+        let mut errors = Vec::new();
+        let (mut metrics, used_credits_cache) = merge_metric_section(
+            credits_metrics,
+            cached.as_ref(),
+            &["total"],
+            "credits",
+            &mut errors,
+        );
+        let (mut key_metrics, used_key_cache) = merge_metric_section(
+            key_metrics,
+            cached.as_ref(),
+            &["total_cost", "limit"],
+            "key",
+            &mut errors,
+        );
+        metrics.append(&mut key_metrics);
+
+        let (daily_usage, used_activity_cache) = match activity_res {
+            Ok(body) => {
+                let daily_usage = build_daily_usage(&body.data);
+                if daily_usage.is_empty() {
+                    log::info!("[{v:?}] /activity 近 30 个已完成 UTC 日无每日数据");
+                    (None, false)
+                } else {
+                    (Some(daily_usage), false)
+                }
             }
-            Err(e) => {
-                log::error!("[{v:?}] /activity 请求失败: {e:?}");
-                None
+            Err(error) => {
+                log::warn!("[{v:?}] /activity {error}");
+                errors.push(format!("/activity: {error}"));
+                let fallback = cached.as_ref().and_then(|snapshot| snapshot.daily_usage.clone());
+                let used_cache = fallback.is_some();
+                (fallback, used_cache)
             }
         };
 
-        if credits.is_none() && keydata.is_none() {
-            return UsageSnapshot::error(v, "无法获取用量数据（请求 / 解析均失败，见 app.log）");
+        if metrics.is_empty() && daily_usage.is_none() {
+            return UsageSnapshot::error(v, errors.join("；"));
         }
 
-        let mut metrics = vec![];
-
-        // 账户余额 = 充值总额 - 累计消耗（来自 /credits），单位美元
-        // key 对齐 DeepSeek 的 "total"，便于前端复用余额/消耗双卡片布局
-        if let Some(c) = credits {
-            let remaining = (c.total_credits - c.total_usage).max(0.0);
-            cache::append_history(&v, "total", remaining);
-            let trend = cache::read_history(&v, "total", 24);
-            metrics.push(Metric {
-                key: "total".into(),
-                display_name: "账户余额".into(),
-                kind: MetricKind::Balance {
-                    amount: remaining,
-                    currency: "USD".into(),
-                },
-                resets_at: None,
-                category: None,
-                trend,
-            });
-        }
-
-        // 本月消耗（来自 /key 的 usage_monthly），单位美元
-        // key 对齐 DeepSeek 的 "total_cost"，前端双卡片布局复用
-        if let Some(k) = keydata {
-            // usage_monthly 可能为 null（API 有时返回 null 而非 0），此时仍展示卡片（显示 $0.00 或实际值）
-            let monthly = k.usage_monthly.unwrap_or(0.0);
-            cache::append_history(&v, "total_cost", monthly);
-            let trend = cache::read_history(&v, "total_cost", 24);
-            metrics.push(Metric {
-                key: "total_cost".into(),
-                display_name: "本月消耗".into(),
-                kind: MetricKind::Amount {
-                    used: monthly,
-                    limit: 0.0,
-                    unit: "$".into(),
-                },
-                resets_at: None,
-                category: None,
-                trend,
-            });
-
-            // key 限额（若该 key 设置了消费上限，作为附加指标保留）
-            if let (Some(limit), Some(remaining)) = (k.limit, k.limit_remaining) {
-                if limit > 0.0 {
-                    let used_pct = ((limit - remaining) / limit * 100.0).clamp(0.0, 100.0);
-                    cache::append_history(&v, "limit_pct", used_pct);
-                    let trend = cache::read_history(&v, "limit_pct", 24);
-                    metrics.push(Metric {
-                        key: "limit".into(),
-                        display_name: "key 限额".into(),
-                        kind: MetricKind::Percentage { used_pct },
-                        resets_at: None,
-                        category: None,
-                        trend,
-                    });
-                }
-            }
-        }
+        let used_cache = used_credits_cache || used_key_cache || used_activity_cache;
+        let last_updated = if used_cache {
+            cached
+                .as_ref()
+                .map(|snapshot| snapshot.last_updated)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp())
+        } else {
+            chrono::Utc::now().timestamp()
+        };
 
         UsageSnapshot {
             vendor: v,
             label: v.label().into(),
             brand_color: v.brand_color().into(),
             metrics,
-            last_updated: chrono::Utc::now().timestamp(),
-            status: Status::Ok,
-            error: None,
+            last_updated,
+            status: if errors.is_empty() {
+                Status::Ok
+            } else {
+                Status::Stale
+            },
+            error: if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("；"))
+            },
             daily_usage,
             model_usage: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_metric_section;
+    use crate::models::{Metric, MetricKind, Status, UsageSnapshot, Vendor};
+
+    fn metric(key: &str) -> Metric {
+        Metric {
+            key: key.into(),
+            display_name: key.into(),
+            kind: MetricKind::Amount {
+                used: 1.0,
+                limit: 0.0,
+                unit: "$".into(),
+            },
+            resets_at: None,
+            trend: Vec::new(),
+            category: None,
+        }
+    }
+
+    #[test]
+    fn failed_section_reuses_only_its_cached_metrics() {
+        let cached = UsageSnapshot {
+            vendor: Vendor::Openrouter,
+            label: "OpenRouter".into(),
+            brand_color: "#8B5CF6".into(),
+            metrics: vec![metric("total"), metric("total_cost"), metric("limit")],
+            last_updated: 1_700_000_000,
+            status: Status::Ok,
+            error: None,
+            daily_usage: None,
+            model_usage: None,
+        };
+        let mut errors = Vec::new();
+
+        let (metrics, used_cache) = merge_metric_section(
+            Err("TLS EOF".into()),
+            Some(&cached),
+            &["total_cost", "limit"],
+            "key",
+            &mut errors,
+        );
+
+        assert!(used_cache);
+        assert_eq!(
+            metrics.iter().map(|metric| metric.key.as_str()).collect::<Vec<_>>(),
+            vec!["total_cost", "limit"]
+        );
+        assert_eq!(errors, vec!["/key: TLS EOF"]);
+    }
+
+    #[test]
+    fn successful_section_does_not_keep_obsolete_cached_metrics() {
+        let cached = UsageSnapshot {
+            vendor: Vendor::Openrouter,
+            label: "OpenRouter".into(),
+            brand_color: "#8B5CF6".into(),
+            metrics: vec![metric("total_cost"), metric("limit")],
+            last_updated: 1_700_000_000,
+            status: Status::Ok,
+            error: None,
+            daily_usage: None,
+            model_usage: None,
+        };
+        let mut errors = Vec::new();
+
+        let (metrics, used_cache) = merge_metric_section(
+            Ok(vec![metric("total_cost")]),
+            Some(&cached),
+            &["total_cost", "limit"],
+            "key",
+            &mut errors,
+        );
+
+        assert!(!used_cache);
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].key, "total_cost");
+        assert!(errors.is_empty());
     }
 }

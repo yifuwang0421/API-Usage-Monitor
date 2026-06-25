@@ -676,15 +676,14 @@ pub async fn validate_usage_token(token: &str) -> bool {
 }
 
 /// 用量 token 捕获成功后的回调
-pub async fn on_usage_token_captured(token: String) {
+pub async fn on_usage_token_captured(token: String) -> Result<(), String> {
     if validate_usage_token(&token).await {
-        if let Err(e) = secrets::save_usage_token(&token) {
-            log::error!("保存 usage_token 失败: {e}");
-            return;
-        }
+        secrets::save_usage_token(&token)?;
         *token_valid_state().write().await = true;
         log::info!("usage_token 验证并保存成功");
+        Ok(())
     } else {
         log::warn!("usage_token 验证失败（HTTP 非 2xx），丢弃");
+        Err("用量 Token 验证失败，请重新登录或检查 Token".into())
     }
 }

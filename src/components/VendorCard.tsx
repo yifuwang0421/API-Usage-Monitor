@@ -3,6 +3,7 @@ import { VENDOR_META } from "../types";
 import { useStore } from "../store";
 import { Logo } from "./Logo";
 import { QuotaRing, TrendChart, DailyTokenChart, DailyTokenChartSingle } from "./Charts";
+import { CircleAlert } from "lucide-react";
 
 function formatNumber(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M";
@@ -67,6 +68,16 @@ function resetDate(resetsAt: number | null): string | null {
   return `${d.getMonth() + 1}月${d.getDate()}日 重置`;
 }
 
+function cacheAge(lastUpdated: number): string {
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - lastUpdated));
+  if (seconds < 60) return "不到 1 分钟前";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
 // 渲染单个指标的主数值
 function metricPrimary(kind: MetricKind): string {
   if (kind.type === "percentage") return `${Math.round(kind.used_pct)}%`;
@@ -109,7 +120,7 @@ function MetricRow({ metric, color }: { metric: Metric; color: string }) {
 
 // 配额卡片：两个并排的圆环（剩余百分比 + 重置时间）
 // 圆环与百分比均表示“剩余”额度（100 - 已用），而非已用。
-// OpenAI / MiniMax 共用此布局。
+// OpenAI / MiniMax / Kimi / 智谱共用此布局。
 function QuotaMetrics({ snapshot, color }: { snapshot: UsageSnapshot; color: string }) {
   const session = snapshot.metrics.find((m) => m.key === "session");
   const weekly = snapshot.metrics.find((m) => m.key === "weekly");
@@ -162,47 +173,54 @@ function BalanceCostMetrics({
   dailyUsage,
   color,
   vendor,
+  stale,
 }: {
   balanceMetric: UsageSnapshot["metrics"][number] | null;
   costMetric: UsageSnapshot["metrics"][number] | null;
   dailyUsage?: UsageSnapshot["dailyUsage"];
   color: string;
   vendor: UsageSnapshot["vendor"];
+  stale: boolean;
 }) {
   const hasDailyChart = dailyUsage && dailyUsage.length > 0;
+  const keepOpenRouterSlots = vendor === "openrouter";
   return (
     <div className="deepseek-summary">
       <div className="ds-metric-cards">
-        {balanceMetric && balanceMetric.kind.type === "balance" && (
+        {(keepOpenRouterSlots || (balanceMetric && balanceMetric.kind.type === "balance")) && (
           <div className="ds-metric-card">
             <div className="ds-metric-label">账户余额</div>
-            <div className="ds-metric-value mono">
-              {formatBalance(
-                (balanceMetric.kind as Extract<MetricKind, { type: "balance" }>).amount,
-                (balanceMetric.kind as Extract<MetricKind, { type: "balance" }>).currency
-              )}
+            <div className={`ds-metric-value mono${balanceMetric ? "" : " is-empty"}`}>
+              {balanceMetric?.kind.type === "balance"
+                ? formatBalance(balanceMetric.kind.amount, balanceMetric.kind.currency)
+                : "--"}
             </div>
           </div>
         )}
-        {costMetric && costMetric.kind.type === "amount" && (
+        {(keepOpenRouterSlots || (costMetric && costMetric.kind.type === "amount")) && (
           <div className="ds-metric-card">
             <div className="ds-metric-label">本月消耗</div>
-            <div className="ds-metric-value mono">
-              {(costMetric.kind as Extract<MetricKind, { type: "amount" }>).unit}
-              {(costMetric.kind as Extract<MetricKind, { type: "amount" }>).used.toFixed(2)}
+            <div className={`ds-metric-value mono${costMetric ? "" : " is-empty"}`}>
+              {costMetric?.kind.type === "amount"
+                ? `${costMetric.kind.unit}${costMetric.kind.used.toFixed(2)}`
+                : "--"}
             </div>
           </div>
         )}
       </div>
-      {hasDailyChart && (
+      {(hasDailyChart || keepOpenRouterSlots) && (
         <div className="ds-daily-chart">
           <div className="ds-chart-title">
             当月每日 Token 消耗
           </div>
-          {vendor === "openrouter" ? (
+          {hasDailyChart && vendor === "openrouter" ? (
             <DailyTokenChartSingle dailyUsage={dailyUsage!} color={color} height={164} />
-          ) : (
+          ) : hasDailyChart ? (
             <DailyTokenChart dailyUsage={dailyUsage!} color={color} height={164} />
+          ) : (
+            <div className="ds-chart-empty">
+              {stale ? "每日明细更新失败" : "近 30 天暂无每日用量"}
+            </div>
           )}
         </div>
       )}
@@ -214,8 +232,12 @@ export function VendorCard({ snapshot }: { snapshot: UsageSnapshot }) {
   const meta = VENDOR_META[snapshot.vendor];
   const setView = useStore((s) => s.setView);
   const isDeepSeek = snapshot.vendor === "deepseek";
-  // 走双圆环配额布局的厂商：OpenAI / MiniMax
-  const isQuotaVendor = snapshot.vendor === "openai" || snapshot.vendor === "minimax";
+  // 走双圆环配额布局的厂商：OpenAI / MiniMax / Kimi / 智谱
+  const isQuotaVendor =
+    snapshot.vendor === "openai" ||
+    snapshot.vendor === "minimax" ||
+    snapshot.vendor === "kimi" ||
+    snapshot.vendor === "zai";
   // 走“账户余额 + 本月消耗”双卡片布局的厂商：DeepSeek（¥）/ OpenRouter（$）
   const isBalanceCostVendor = snapshot.vendor === "deepseek" || snapshot.vendor === "openrouter";
 
@@ -253,6 +275,21 @@ export function VendorCard({ snapshot }: { snapshot: UsageSnapshot }) {
             <div className="card-sub">
               <span className="status-dot" style={{ background: statusColor(snapshot.status) }} />
               {statusLabel(snapshot.status)}
+              {snapshot.status === "stale" && snapshot.error && (
+                <span
+                  className="status-info"
+                  tabIndex={0}
+                  aria-label={`实时更新失败，正在显示 ${cacheAge(snapshot.last_updated)}的缓存：${snapshot.error}`}
+                >
+                  <CircleAlert size={11} aria-hidden="true" />
+                  <span className="status-info-tip" role="tooltip">
+                    <span className="status-info-title">
+                      实时更新失败，正在显示 {cacheAge(snapshot.last_updated)}的缓存
+                    </span>
+                    <span className="status-info-error">{snapshot.error}</span>
+                  </span>
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -292,10 +329,11 @@ export function VendorCard({ snapshot }: { snapshot: UsageSnapshot }) {
               dailyUsage={snapshot.dailyUsage}
               color={meta.brand_color}
               vendor={snapshot.vendor}
+              stale={snapshot.status === "stale"}
             />
           )}
 
-          {/* ── 配额类厂商（OpenAI / MiniMax）：双圆环配额卡片 ── */}
+          {/* ── 配额类厂商（OpenAI / MiniMax / Kimi / 智谱）：双圆环配额卡片 ── */}
           {isQuotaVendor && <QuotaMetrics snapshot={snapshot} color={meta.brand_color} />}
 
           {/* ── 其他厂商：常规指标列表 ── */}

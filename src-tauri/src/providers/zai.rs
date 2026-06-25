@@ -1,74 +1,127 @@
 use async_trait::async_trait;
+use serde_json::Value;
+
 use crate::cache;
+use crate::config::load_config;
 use crate::models::{Metric, MetricKind, Status, UsageSnapshot, Vendor};
-use crate::proxy;
 use crate::providers::Provider;
+use crate::proxy;
 use crate::secrets;
 
-/// Z.AI (GLM) 用量查询（逆向端点，实验性，结构可能随版本变化）
-/// GET https://api.z.ai/api/monitor/usage/quota/limit
-/// Authorization: Bearer <api_key>
-/// 已知响应字段（宽松解析）：会话窗口 / 周窗口用量百分比与重置时间。
-/// 不同套餐返回结构略有差异，这里对多种键名做兼容。
+/// 智谱 Coding Plan 配额查询（未公开稳定 API，结构可能随版本变化）。
+/// 国内：https://open.bigmodel.cn/api/monitor/usage/quota/limit
+/// 海外：https://api.z.ai/api/monitor/usage/quota/limit
+/// Authorization 直接传 API Key，不加 Bearer 前缀。
 pub struct ZaiProvider;
 
-#[derive(serde::Deserialize)]
-#[allow(dead_code)]
-struct QuotaResp {
-    // 成功标志：可能是 {"success": true, "data": {...}} 或直接平铺
-    #[serde(default)]
-    success: Option<bool>,
-    #[serde(default)]
-    data: Option<serde_json::Value>,
-    #[serde(default)]
-    msg: Option<String>,
-    // 平铺字段（部分版本）
-    #[serde(default)]
-    five_hour: Option<Window>,
-    #[serde(default)]
-    seven_day: Option<Window>,
-    #[serde(default)]
-    session: Option<Window>,
-    #[serde(default)]
-    weekly: Option<Window>,
+fn number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+    })
 }
 
-#[derive(serde::Deserialize, Default, Clone)]
-struct Window {
-    #[serde(default)]
-    utilization: Option<f64>,
-    #[serde(default)]
-    used_pct: Option<f64>,
-    #[serde(default)]
-    resets_at: Option<serde_json::Value>,
-}
-
-impl Window {
-    fn pct(&self) -> Option<f64> {
-        self.utilization.or(self.used_pct)
+fn reset_ts(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    if let Some(raw) = value.as_i64() {
+        return Some(if raw > 1_000_000_000_000 {
+            raw / 1000
+        } else {
+            raw
+        });
     }
-    fn reset_ts(&self) -> Option<i64> {
-        self.resets_at.as_ref().and_then(|v| {
-            v.as_i64().or_else(|| {
-                v.as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.timestamp())
-            })
-        })
+    value
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|date| date.timestamp())
+}
+
+fn quota_metric(vendor: &Vendor, key: &str, used_pct: f64, resets_at: Option<i64>) -> Metric {
+    let used_pct = used_pct.clamp(0.0, 100.0);
+    cache::append_history(vendor, key, used_pct);
+
+    Metric {
+        key: key.into(),
+        display_name: if key == "session" {
+            "5h 限额".into()
+        } else {
+            "周限额".into()
+        },
+        kind: MetricKind::Percentage { used_pct },
+        resets_at,
+        trend: cache::read_history(vendor, key, 24),
+        category: None,
     }
 }
 
-fn extract_windows(data: &serde_json::Value) -> (Option<Window>, Option<Window>) {
-    // 尝试多种键名组合
-    let session = data
-        .get("five_hour")
-        .or_else(|| data.get("session"))
-        .and_then(|v| serde_json::from_value::<Window>(v.clone()).ok());
-    let weekly = data
-        .get("seven_day")
-        .or_else(|| data.get("weekly"))
-        .and_then(|v| serde_json::from_value::<Window>(v.clone()).ok());
-    (session, weekly)
+fn parse_limit_metrics(vendor: &Vendor, data: &Value) -> Vec<Metric> {
+    let mut session = None;
+    let mut weekly = None;
+
+    if let Some(limits) = data.get("limits").and_then(Value::as_array) {
+        for limit in limits {
+            if limit.get("type").and_then(Value::as_str) != Some("TOKENS_LIMIT") {
+                continue;
+            }
+
+            let Some(percentage) = number(limit.get("percentage")) else {
+                continue;
+            };
+            let resets_at = reset_ts(limit.get("nextResetTime"));
+
+            match number(limit.get("unit")).map(|unit| unit as i64) {
+                // unit=3, number=5：5 小时窗口。
+                Some(3) if session.is_none() => {
+                    session = Some(quota_metric(vendor, "session", percentage, resets_at));
+                }
+                // unit=6, number=1：周窗口。
+                Some(6) if weekly.is_none() => {
+                    weekly = Some(quota_metric(vendor, "weekly", percentage, resets_at));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    [session, weekly].into_iter().flatten().collect()
+}
+
+fn parse_legacy_window(
+    vendor: &Vendor,
+    data: &Value,
+    key: &str,
+    names: &[&str],
+) -> Option<Metric> {
+    let window = names.iter().find_map(|name| data.get(*name))?;
+    let percentage = number(
+        window
+            .get("utilization")
+            .or_else(|| window.get("used_pct"))
+            .or_else(|| window.get("percentage")),
+    )?;
+    let resets_at = reset_ts(
+        window
+            .get("resets_at")
+            .or_else(|| window.get("resetTime"))
+            .or_else(|| window.get("nextResetTime")),
+    );
+    Some(quota_metric(vendor, key, percentage, resets_at))
+}
+
+fn parse_metrics(vendor: &Vendor, payload: &Value) -> Vec<Metric> {
+    let data = payload.get("data").unwrap_or(payload);
+    let metrics = parse_limit_metrics(vendor, data);
+    if !metrics.is_empty() {
+        return metrics;
+    }
+
+    [
+        parse_legacy_window(vendor, data, "session", &["five_hour", "session"]),
+        parse_legacy_window(vendor, data, "weekly", &["seven_day", "weekly"]),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[async_trait]
@@ -78,84 +131,62 @@ impl Provider for ZaiProvider {
     }
 
     async fn fetch(&self) -> UsageSnapshot {
-        let v = Vendor::Zai;
-        let key = match secrets::load_key(v) {
-            Some(k) => k,
-            None => return UsageSnapshot::not_configured(v),
+        let vendor = Vendor::Zai;
+        let key = match secrets::load_key(vendor) {
+            Some(key) => key,
+            None => return UsageSnapshot::not_configured(vendor),
         };
 
-        let client = proxy::build_client();
+        let config = load_config();
+        let region = config
+            .vendors
+            .get(&vendor)
+            .and_then(|vendor_config| vendor_config.zai_region.as_deref())
+            .unwrap_or("global");
+        let base = if region == "cn" {
+            "https://open.bigmodel.cn"
+        } else {
+            "https://api.z.ai"
+        };
+        let url = format!("{base}/api/monitor/usage/quota/limit");
 
-        let res = client
-            .get("https://api.z.ai/api/monitor/usage/quota/limit")
-            .bearer_auth(&key)
+        let response = proxy::build_client()
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, &key)
+            .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await;
 
-        match res {
-            Ok(r) => {
-                let status = r.status();
-                let text = r.text().await.unwrap_or_default();
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
                 if !status.is_success() {
-                    return UsageSnapshot::error(v, format!("HTTP {status}"));
+                    return UsageSnapshot::error(vendor, format!("HTTP {status}"));
                 }
-                match serde_json::from_str::<QuotaResp>(&text) {
-                    Ok(body) => {
-                        // 优先从 data 提取，再回退平铺字段
-                        let (s, w) = if let Some(data) = &body.data {
-                            extract_windows(data)
-                        } else {
-                            (body.five_hour.clone(), body.seven_day.clone())
-                        };
 
-                        let mut metrics = vec![];
-
-                        if let Some(session) = &s {
-                            if let Some(pct) = session.pct() {
-                                cache::append_history(&v, "session", pct);
-                                let trend = cache::read_history(&v, "session", 24);
-                                metrics.push(Metric {
-                                    key: "session".into(),
-                                    display_name: "5小时会话".into(),
-                                    kind: MetricKind::Percentage {
-                                        used_pct: pct.clamp(0.0, 100.0),
-                                    },
-                                    resets_at: session.reset_ts(),
-                                    category: None,
-                                    trend,
-                                });
-                            }
-                        }
-                        if let Some(weekly) = &w {
-                            if let Some(pct) = weekly.pct() {
-                                cache::append_history(&v, "weekly", pct);
-                                let trend = cache::read_history(&v, "weekly", 24);
-                                metrics.push(Metric {
-                                    key: "weekly".into(),
-                                    display_name: "周用量".into(),
-                                    kind: MetricKind::Percentage {
-                                        used_pct: pct.clamp(0.0, 100.0),
-                                    },
-                                    resets_at: weekly.reset_ts(),
-                                    category: None,
-                                    trend,
-                                });
-                            }
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(payload) => {
+                        if payload.get("success").and_then(Value::as_bool) == Some(false) {
+                            let message = payload
+                                .get("msg")
+                                .and_then(Value::as_str)
+                                .unwrap_or("额度接口返回失败");
+                            return UsageSnapshot::error(vendor, message);
                         }
 
+                        let metrics = parse_metrics(&vendor, &payload);
                         if metrics.is_empty() {
                             return UsageSnapshot::error(
-                                v,
-                                body.msg.unwrap_or_else(|| {
-                                    "未能解析用量数据（端点结构可能已变更）".into()
-                                }),
+                                vendor,
+                                "未能解析智谱 5h / 周配额数据（接口结构可能已变更）",
                             );
                         }
 
                         UsageSnapshot {
-                            vendor: v,
-                            label: v.label().into(),
-                            brand_color: v.brand_color().into(),
+                            vendor,
+                            label: vendor.label().into(),
+                            brand_color: vendor.brand_color().into(),
                             metrics,
                             last_updated: chrono::Utc::now().timestamp(),
                             status: Status::Ok,
@@ -164,13 +195,64 @@ impl Provider for ZaiProvider {
                             model_usage: None,
                         }
                     }
-                    Err(e) => UsageSnapshot::error(v, format!("解析失败: {e}")),
+                    Err(error) => UsageSnapshot::error(vendor, format!("解析失败: {error}")),
                 }
             }
-            Err(e) => {
-                log::error!("[{v:?}] /quota/limit 请求失败: {e:?}");
-                UsageSnapshot::error(v, format!("请求失败: {e:?}"))
+            Err(error) => {
+                log::error!("[{vendor:?}] {url} 请求失败: {error:?}");
+                UsageSnapshot::error(vendor, format!("请求失败: {error:?}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_metrics;
+    use crate::models::{MetricKind, Vendor};
+
+    #[test]
+    fn parses_current_coding_plan_windows() {
+        let payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "limits": [
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 3,
+                        "number": 5,
+                        "percentage": 12,
+                        "nextResetTime": 1_780_539_971_291_i64
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 6,
+                        "number": 1,
+                        "percentage": 32,
+                        "nextResetTime": 1_780_742_112_996_i64
+                    },
+                    {
+                        "type": "TIME_LIMIT",
+                        "unit": 5,
+                        "percentage": 5
+                    }
+                ]
+            }
+        });
+
+        let metrics = parse_metrics(&Vendor::Zai, &payload);
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].key, "session");
+        assert_eq!(metrics[1].key, "weekly");
+        assert_eq!(metrics[0].resets_at, Some(1_780_539_971));
+        assert_eq!(metrics[1].resets_at, Some(1_780_742_112));
+        assert!(matches!(
+            metrics[0].kind,
+            MetricKind::Percentage { used_pct } if used_pct == 12.0
+        ));
+        assert!(matches!(
+            metrics[1].kind,
+            MetricKind::Percentage { used_pct } if used_pct == 32.0
+        ));
     }
 }

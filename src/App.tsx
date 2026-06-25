@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore, useOrderedSnapshots } from "./store";
 import { useResolvedTheme, applyTheme } from "./theme";
@@ -9,6 +9,7 @@ import { ArrowUpDown } from "lucide-react";
 import {
   getConfig,
   getAllSnapshots,
+  flushWindowState,
   refreshAll,
   onUsageUpdate,
   onUsageTokenCaptured,
@@ -17,6 +18,11 @@ import {
 import "./styles/app.css";
 
 async function closeWindow() {
+  try {
+    await flushWindowState();
+  } catch (error) {
+    console.error("flushWindowState failed:", error);
+  }
   await getCurrentWindow().hide();
 }
 async function minimizeWindow() {
@@ -30,6 +36,7 @@ function Dashboard() {
   const setView = useStore((s) => s.setView);
   const theme = useStore((s) => s.config.theme);
   const [sortOpen, setSortOpen] = useState(false);
+  const sortTriggerRef = useRef<HTMLButtonElement>(null);
 
   const resolved = useResolvedTheme(theme);
   useEffect(() => {
@@ -40,10 +47,9 @@ function Dashboard() {
 
   // 订阅 DeepSeek 用量 Token 同步事件
   useEffect(() => {
-    const unCaptured = onUsageTokenCaptured((_token) => {
-      // token 已在 Rust 侧验证并保存，这里触发全量刷新以展示用量
-      console.log('[App] usage-token-captured, triggering refreshAll');
-      refreshAll();
+    const unCaptured = onUsageTokenCaptured(() => {
+      // 后端已验证、保存并完成一次 DeepSeek 刷新；前端无需重复请求。
+      console.log('[App] usage-token-captured');
     });
     const unEnded = onUsageSyncEnded(() => {
       // 同步结束（超时/窗口关闭），不做特别处理
@@ -60,13 +66,16 @@ function Dashboard() {
     try {
       await refreshAll();
     } finally {
-      setTimeout(() => setRefreshing(false), 600);
+      setRefreshing(false);
     }
   }
 
   const okCount = snapshots.filter((s) => s.status === "ok").length;
   const errCount = snapshots.filter(
-    (s) => s.status === "error" || s.status === "not_configured"
+    (s) =>
+      s.status === "error" ||
+      s.status === "stale" ||
+      s.status === "not_configured"
   ).length;
   const lastTs = snapshots
     .map((s) => s.last_updated)
@@ -127,6 +136,7 @@ function Dashboard() {
           <div className="topbar-actions">
             <button
               className="sort-btn"
+              ref={sortTriggerRef}
               onClick={() => setSortOpen(true)}
               title="自定义排序"
               aria-label="自定义排序"
@@ -154,7 +164,11 @@ function Dashboard() {
         </div>
       </div>
 
-      <SortModal open={sortOpen} onClose={() => setSortOpen(false)} />
+      <SortModal
+        open={sortOpen}
+        onClose={() => setSortOpen(false)}
+        triggerRef={sortTriggerRef}
+      />
     </div>
   );
 }

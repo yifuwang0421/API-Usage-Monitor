@@ -28,9 +28,9 @@
 | **OpenAI Codex** | `chatgpt.com/backend-api/wham/usage` | 5 小时 / 周窗口百分比、credits | 读取 Codex CLI 登录态（`~/.codex/auth.json`） |
 | **OpenRouter** | `/api/v1/credits` + `/api/v1/key` | 剩余额度、累计消耗、key 限额 | API key（Bearer） |
 | **DeepSeek** | `/user/balance` | 总余额 / 赠送额度 / 充值额度 | API key（Bearer） |
-| **Z.AI (GLM)** | `api.z.ai/api/monitor/usage/quota/limit` | 5 小时会话 / 周用量百分比（实验性） | API key（Bearer） |
+| **智谱 / Z.AI (GLM)** | `open.bigmodel.cn`（国内）/ `api.z.ai`（海外） | 5h / 周剩余限额（实验性） | 对应平台 API Key（两端不通用） |
 | **MiniMax** | `/v1/api/openplatform/coding_plan/remains` | 各模型区间 / 周用量百分比 | API key（Bearer），国内/海外域名可配 |
-| **Kimi** (Moonshot) | `/v1/users/me/balance` | 账户余额 | API key（Bearer） |
+| **Kimi** | `https://api.kimi.com/coding/v1/usages` | 5h / 周剩余限额 | Kimi Coding Plan key（`sk-kimi-...`） |
 | **Gemini** (Google) | Generative Language API | 用量 / 限额 | API key（Bearer） |
 
 ---
@@ -123,6 +123,7 @@ src/               # React 前端
 - **OAuth 类（Claude / Codex）**：需先通过官方 CLI 登录（`claude` / `codex`），应用只读其登录态，仅刷新 token 时回写 credentials 文件（保留未知字段）
 - **API key 类**：在设置面板填入，保存到 Windows 凭据管理器，磁盘不留明文
 - **MiniMax**：可选国内（`minimaxi.com`）或海外（`minimax.io`）域名
+- **智谱 / Z.AI**：可选国内（`open.bigmodel.cn`）或海外（`api.z.ai`）平台；账号与 API Key 不通用
 - 刷新间隔默认 5 分钟（OAuth）/ 10 分钟（余额类），可在设置中调整
 - 配置文件位置：`%APPDATA%\LLMUsageMonitor\config.json`
 

@@ -9,17 +9,81 @@ mod secrets;
 use crate::providers::deepseek;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    Manager, State,
+    Emitter, Manager, State,
 };
-use std::sync::RwLock;
 
+use config::{ConfigChange, ConfigStore};
 use models::{UsageSnapshot, Vendor};
 use scheduler::Scheduler;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigEffect {
+    None,
+    Reschedule,
+    StartVendor(Vendor),
+    StopVendor(Vendor),
+    RefreshVendor(Vendor),
+}
+
+fn config_effect(update: &config::ConfigUpdate) -> ConfigEffect {
+    match update.change {
+        ConfigChange::Theme { .. } => ConfigEffect::None,
+        ConfigChange::AlertRemainingThreshold { .. } => ConfigEffect::None,
+        ConfigChange::GlobalInterval { .. } => {
+            if update.previous.global_interval_sec != update.current.global_interval_sec {
+                ConfigEffect::Reschedule
+            } else {
+                ConfigEffect::None
+            }
+        }
+        ConfigChange::VendorEnabled { vendor, enabled } => {
+            let was_enabled = update
+                .previous
+                .vendors
+                .get(&vendor)
+                .map(|config| config.enabled)
+                .unwrap_or(false);
+            match (was_enabled, enabled) {
+                (false, true) => ConfigEffect::StartVendor(vendor),
+                (true, false) => ConfigEffect::StopVendor(vendor),
+                _ => ConfigEffect::None,
+            }
+        }
+        ConfigChange::MinimaxRegion { .. } => {
+            if update.previous != update.current
+                && update
+                    .current
+                    .vendors
+                    .get(&Vendor::Minimax)
+                    .map(|config| config.enabled)
+                    .unwrap_or(false)
+            {
+                ConfigEffect::RefreshVendor(Vendor::Minimax)
+            } else {
+                ConfigEffect::None
+            }
+        }
+        ConfigChange::ZaiRegion { .. } => {
+            if update.previous != update.current
+                && update
+                    .current
+                    .vendors
+                    .get(&Vendor::Zai)
+                    .map(|config| config.enabled)
+                    .unwrap_or(false)
+            {
+                ConfigEffect::RefreshVendor(Vendor::Zai)
+            } else {
+                ConfigEffect::None
+            }
+        }
+    }
+}
 
 /// 内存中的快照状态，供前端命令查询
 #[derive(Default)]
@@ -61,44 +125,118 @@ impl AppState {
             m.insert(snap.vendor, snap);
         }
     }
+    pub fn get_snapshot(&self, vendor: Vendor) -> Option<UsageSnapshot> {
+        self.snapshots
+            .read()
+            .ok()
+            .and_then(|snapshots| snapshots.get(&vendor).cloned())
+    }
+}
+
+#[derive(Default)]
+struct WindowSaveDebouncer {
+    pending: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl WindowSaveDebouncer {
+    fn schedule(&self, app: tauri::AppHandle) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = pending.take() {
+            handle.abort();
+        }
+        let handle = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            save_window_state(&app);
+        });
+        *pending = Some(handle);
+    }
+
+    fn flush(&self, app: &tauri::AppHandle) {
+        if let Some(handle) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        save_window_state(app);
+    }
 }
 
 // ===== Tauri 命令 =====
 
 #[tauri::command]
-fn get_config() -> config::AppConfig {
-    config::load_config()
+fn get_config(store: State<'_, Arc<ConfigStore>>) -> config::AppConfig {
+    store.get()
 }
 
 #[tauri::command]
-fn save_config(
-    config: config::AppConfig,
+async fn update_config(
+    change: ConfigChange,
     app: tauri::AppHandle,
+    store: State<'_, Arc<ConfigStore>>,
     scheduler: State<'_, Arc<Scheduler>>,
-) -> Result<(), String> {
-    config::save_config(&config).map_err(|e| e.to_string())?;
-    // 配置变更后重启调度器（先 restart 让 handles 复位），再触发一次即时刷新，
-    // 这样新启用的厂商可以立即拉一次，避免 restart 把 refresh 任务 abort 的竞态。
-    let sched = scheduler.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        sched.restart(app.clone()).await;
-        sched.refresh_all(app).await;
-    });
-    Ok(())
+) -> Result<config::AppConfig, String> {
+    match &change {
+        ConfigChange::Theme { value }
+            if !matches!(value.as_str(), "dark" | "light" | "system") =>
+        {
+            return Err("无效主题".into());
+        }
+        ConfigChange::GlobalInterval { value } if *value == 0 => {
+            return Err("刷新间隔必须大于 0".into());
+        }
+        ConfigChange::AlertRemainingThreshold { value }
+            if ![10.0, 15.0, 20.0, 25.0].contains(value) =>
+        {
+            return Err("提醒阈值必须是 10%、15%、20% 或 25%".into());
+        }
+        ConfigChange::MinimaxRegion { value } | ConfigChange::ZaiRegion { value }
+            if !matches!(value.as_str(), "cn" | "global") =>
+        {
+            return Err("无效区域".into());
+        }
+        _ => {}
+    }
+    let update = store.apply_change(change).map_err(|e| e.to_string())?;
+
+    match config_effect(&update) {
+        ConfigEffect::None => {}
+        ConfigEffect::Reschedule => scheduler.reschedule(app, update.current.clone()).await,
+        ConfigEffect::StartVendor(vendor) => {
+            scheduler
+                .start_vendor(app, vendor, &update.current)
+                .await;
+        }
+        ConfigEffect::StopVendor(vendor) => scheduler.stop_vendor(vendor).await,
+        ConfigEffect::RefreshVendor(vendor) => {
+            let scheduler = scheduler.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                scheduler.refresh_vendor(app, vendor).await;
+            });
+        }
+    }
+
+    Ok(update.current)
 }
 
 /// 仅持久化主页厂商卡片的自定义排序。
-/// 与 `save_config` 不同：只写文件，**不**重启调度器、**不**触发厂商刷新，
+/// 只更新排序字段，**不**重启调度器、**不**触发厂商刷新，
 /// 避免拖拽排序时反复拉取用量。
 #[tauri::command]
-fn save_vendor_order(order: Vec<Vendor>) -> Result<(), String> {
-    let mut cfg = config::load_config();
-    cfg.vendor_order = Some(order);
-    config::save_config(&cfg).map_err(|e| e.to_string())
+fn save_vendor_order(
+    order: Vec<Vendor>,
+    store: State<'_, Arc<ConfigStore>>,
+) -> Result<config::AppConfig, String> {
+    store.update_vendor_order(order).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_api_key(
+async fn save_api_key(
     vendor: Vendor,
     key: String,
     app: tauri::AppHandle,
@@ -106,38 +244,28 @@ fn save_api_key(
 ) -> Result<(), String> {
     log::info!("save_api_key: vendor={vendor:?}");
     secrets::save_key(vendor, &key)?;
-    // key 变更后只触发即时刷新，不再 restart —— restart 会 abort 上面那次 refresh，
-    // 导致用户保存 key 后第一次拉取几乎一定丢失。
-    let sched = scheduler.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        sched.refresh_all(app).await;
-    });
+    scheduler.refresh_vendor(app, vendor).await;
     Ok(())
 }
 
 #[tauri::command]
-fn delete_api_key(
+async fn delete_api_key(
     vendor: Vendor,
     app: tauri::AppHandle,
-    scheduler: State<'_, Arc<Scheduler>>,
 ) -> Result<(), String> {
     log::info!("delete_api_key: vendor={vendor:?}");
     secrets::delete_key(vendor)?;
-    let sched = scheduler.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        sched.restart(app).await;
-    });
+    let snapshot = UsageSnapshot::not_configured(vendor);
+    if let Some(state) = app.try_state::<AppState>() {
+        state.set_snapshot(snapshot.clone());
+    }
+    let _ = app.emit("usage-update", snapshot);
     Ok(())
 }
 
 #[tauri::command]
 fn has_api_key(vendor: Vendor) -> bool {
     secrets::has_key(vendor)
-}
-
-#[tauri::command]
-fn get_api_key(vendor: Vendor) -> Option<String> {
-    secrets::load_key(vendor)
 }
 
 #[tauri::command]
@@ -148,6 +276,16 @@ async fn get_all_snapshots(state: State<'_, AppState>) -> Result<Vec<UsageSnapsh
 #[tauri::command]
 async fn refresh_all(app: tauri::AppHandle, scheduler: State<'_, Arc<Scheduler>>) -> Result<(), String> {
     scheduler.refresh_all(app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh_vendor(
+    vendor: Vendor,
+    app: tauri::AppHandle,
+    scheduler: State<'_, Arc<Scheduler>>,
+) -> Result<(), String> {
+    scheduler.refresh_vendor(app, vendor).await;
     Ok(())
 }
 
@@ -179,14 +317,13 @@ fn start_usage_sync(app: tauri::AppHandle) -> Result<(), String> {
 
 /// 手动保存 usage_token（从浏览器控制台粘贴）
 #[tauri::command]
-fn save_usage_token(token: String, app: tauri::AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn(async move {
-        deepseek::on_usage_token_captured(token.clone()).await;
-        // token 捕获成功后触发一次 DeepSeek 刷新
-        if let Some(sched) = app.try_state::<Arc<Scheduler>>() {
-            sched.refresh_vendor(app.clone(), models::Vendor::Deepseek).await;
-        }
-    });
+async fn save_usage_token(
+    token: String,
+    app: tauri::AppHandle,
+    scheduler: State<'_, Arc<Scheduler>>,
+) -> Result<(), String> {
+    deepseek::on_usage_token_captured(token).await?;
+    scheduler.refresh_vendor(app, Vendor::Deepseek).await;
     Ok(())
 }
 
@@ -234,15 +371,23 @@ fn save_window_state(app: &tauri::AppHandle) {
         _ => (None, None),
     };
 
-    let mut cfg = config::load_config();
-    cfg.window = config::WindowState {
+    let window = config::WindowState {
         x,
         y,
         width,
         height,
         maximized,
     };
-    let _ = config::save_config(&cfg);
+    if let Some(store) = app.try_state::<Arc<ConfigStore>>() {
+        if let Err(error) = store.update_window(window) {
+            log::warn!("保存窗口状态失败: {error}");
+        }
+    }
+}
+
+#[tauri::command]
+fn flush_window_state(app: tauri::AppHandle, debouncer: State<'_, WindowSaveDebouncer>) {
+    debouncer.flush(&app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -273,6 +418,7 @@ pub fn run() {
 
     let state = AppState::new();
     let scheduler = Arc::new(Scheduler::new());
+    let config_store = Arc::new(ConfigStore::new());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -285,8 +431,11 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(state)
         .manage(scheduler.clone())
+        .manage(config_store.clone())
+        .manage(WindowSaveDebouncer::default())
         .setup({
             let scheduler = scheduler.clone();
+            let config_store = config_store.clone();
             move |app| {
                 // 初始加载缓存快照到内存状态（同步写入，std::sync::RwLock）
                 let state = app.state::<AppState>();
@@ -305,12 +454,13 @@ pub fn run() {
                 // 启动调度器
                 let app_handle = app.handle().clone();
                 let sched = scheduler.clone();
+                let startup_config = config_store.get();
                 tauri::async_runtime::spawn(async move {
-                    sched.restart(app_handle).await;
+                    sched.restart(app_handle, startup_config, true).await;
                 });
                 // 恢复窗口位置/大小
                 if let Some(w) = app.get_webview_window("main") {
-                    let cfg = config::load_config();
+                    let cfg = config_store.get();
                     let ws = &cfg.window;
                     if !ws.is_empty() {
                         if let (Some(x), Some(y)) = (ws.x, ws.y) {
@@ -332,7 +482,19 @@ pub fn run() {
                     w.on_window_event(move |event| {
                         match event {
                             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                                save_window_state(&app_h);
+                                if let Some(debouncer) =
+                                    app_h.try_state::<WindowSaveDebouncer>()
+                                {
+                                    debouncer.schedule(app_h.clone());
+                                }
+                            }
+                            tauri::WindowEvent::CloseRequested { .. }
+                            | tauri::WindowEvent::Destroyed => {
+                                if let Some(debouncer) =
+                                    app_h.try_state::<WindowSaveDebouncer>()
+                                {
+                                    debouncer.flush(&app_h);
+                                }
                             }
                             _ => {}
                         }
@@ -349,20 +511,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
-            save_config,
+            update_config,
             save_vendor_order,
             save_api_key,
             delete_api_key,
             has_api_key,
-            get_api_key,
             get_all_snapshots,
             refresh_all,
+            refresh_vendor,
             check_oauth_status,
             start_usage_sync,
             save_usage_token,
             clear_usage_token,
             has_usage_token,
             has_deepseek_key,
+            flush_window_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -400,6 +563,9 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                if let Some(debouncer) = app.try_state::<WindowSaveDebouncer>() {
+                    debouncer.flush(app);
+                }
                 app.exit(0);
             }
             _ => {}
@@ -434,4 +600,68 @@ fn show_window(w: &tauri::WebviewWindow) {
     let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{config_effect, ConfigEffect};
+    use crate::config::{AppConfig, ConfigChange, ConfigUpdate};
+    use crate::models::Vendor;
+
+    fn update(change: ConfigChange, mutate: impl FnOnce(&mut AppConfig)) -> ConfigUpdate {
+        let previous = AppConfig::default();
+        let mut current = previous.clone();
+        mutate(&mut current);
+        ConfigUpdate {
+            previous,
+            current,
+            change,
+        }
+    }
+
+    #[test]
+    fn theme_change_has_no_scheduler_effect() {
+        let update = update(
+            ConfigChange::Theme {
+                value: "light".into(),
+            },
+            |config| config.theme = "light".into(),
+        );
+        assert_eq!(config_effect(&update), ConfigEffect::None);
+    }
+
+    #[test]
+    fn interval_and_vendor_changes_are_scoped() {
+        let interval = update(
+            ConfigChange::GlobalInterval { value: 600 },
+            |config| config.global_interval_sec = 600,
+        );
+        assert_eq!(config_effect(&interval), ConfigEffect::Reschedule);
+
+        let vendor = Vendor::Kimi;
+        let enabled = update(
+            ConfigChange::VendorEnabled {
+                vendor,
+                enabled: true,
+            },
+            |config| config.vendors.get_mut(&vendor).unwrap().enabled = true,
+        );
+        assert_eq!(
+            config_effect(&enabled),
+            ConfigEffect::StartVendor(Vendor::Kimi)
+        );
+    }
+
+    #[test]
+    fn disabled_vendor_region_change_does_not_refresh() {
+        let region = update(
+            ConfigChange::ZaiRegion { value: "cn".into() },
+            |config| {
+                let zai = config.vendors.get_mut(&Vendor::Zai).unwrap();
+                zai.enabled = false;
+                zai.zai_region = Some("cn".into());
+            },
+        );
+        assert_eq!(config_effect(&region), ConfigEffect::None);
+    }
 }
