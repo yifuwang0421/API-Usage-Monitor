@@ -462,13 +462,25 @@ async fn finish_capture<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     token: String,
 ) {
-    // ① 保存到凭据存储
-    on_usage_token_captured(token.clone()).await;
+    // ① 验证并保存到凭据存储
+    if let Err(error) = on_usage_token_captured(token.clone()).await {
+        log::warn!("网页登录捕获的 usage_token 无效: {error}");
+        let _ = app.emit("usage-token-capture-failed", error);
+        let _ = window.close();
+        return;
+    }
 
-    // ② 通知前端
-    let _ = app.emit("usage-token-captured", token);
+    // ② 后端唯一负责刷新，前端事件只更新交互状态。
+    if let Some(scheduler) = app.try_state::<std::sync::Arc<crate::scheduler::Scheduler>>() {
+        scheduler
+            .refresh_vendor(app.clone(), crate::models::Vendor::Deepseek)
+            .await;
+    }
 
-    // ③ 关闭窗口
+    // ③ 通知前端
+    let _ = app.emit("usage-token-captured", ());
+
+    // ④ 关闭窗口
     let _ = window.close();
 }
 

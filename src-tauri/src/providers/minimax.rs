@@ -40,10 +40,10 @@ struct ModelRemain {
     current_weekly_usage_count: f64,
     /// 区间剩余百分比（0-100），API 原生字段优先使用
     #[serde(default)]
-    current_interval_remaining_percent: f64,
+    current_interval_remaining_percent: Option<f64>,
     /// 周剩余百分比（0-100），API 原生字段优先使用
     #[serde(default)]
-    current_weekly_remaining_percent: f64,
+    current_weekly_remaining_percent: Option<f64>,
     // 窗口结束时间（重置时间）：end_time / weekly_end_time，毫秒时间戳
     #[serde(default)]
     end_time: serde_json::Value,
@@ -75,6 +75,16 @@ fn parse_ts(v: &serde_json::Value) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+fn usage_pct(remaining_pct: Option<f64>, used: f64, total: f64) -> Option<f64> {
+    if let Some(remaining) = remaining_pct {
+        return Some((100.0 - remaining).clamp(0.0, 100.0));
+    }
+    if total > 0.0 {
+        return Some((used / total * 100.0).clamp(0.0, 100.0));
+    }
+    None
 }
 
 #[async_trait]
@@ -131,17 +141,12 @@ impl Provider for MiniMaxProvider {
                         // 取第一个有效模型的区间/周用量，产出与 OpenAI 一致的
                         // session(5h) / weekly 两个 Percentage 指标，前端共用双圆环布局。
                         for m in &body.model_remains {
-                            // 区间用量：优先用 remaining_percent（API 原生字段），
-                            // 若为 0 则回退到 count 计算
-                            let interval_pct = if m.current_interval_remaining_percent > 0.0 {
-                                // remaining_percent 是剩余百分比，100 - remaining = 已用百分比
-                                (100.0 - m.current_interval_remaining_percent).clamp(0.0, 100.0)
-                            } else if m.current_interval_total_count > 0.0 {
-                                (m.current_interval_usage_count
-                                    / m.current_interval_total_count
-                                    * 100.0)
-                                    .clamp(0.0, 100.0)
-                            } else {
+                            // remaining_percent 存在时始终优先使用；Some(0) 表示额度已耗尽。
+                            let Some(interval_pct) = usage_pct(
+                                m.current_interval_remaining_percent,
+                                m.current_interval_usage_count,
+                                m.current_interval_total_count,
+                            ) else {
                                 continue;
                             };
                             cache::append_history(&v, "session", interval_pct);
@@ -155,14 +160,11 @@ impl Provider for MiniMaxProvider {
                                 trend,
                             });
                             // 周用量：同样优先用 remaining_percent
-                            let weekly_pct = if m.current_weekly_remaining_percent > 0.0 {
-                                (100.0 - m.current_weekly_remaining_percent).clamp(0.0, 100.0)
-                            } else if m.current_weekly_total_count > 0.0 {
-                                (m.current_weekly_usage_count
-                                    / m.current_weekly_total_count
-                                    * 100.0)
-                                    .clamp(0.0, 100.0)
-                            } else {
+                            let Some(weekly_pct) = usage_pct(
+                                m.current_weekly_remaining_percent,
+                                m.current_weekly_usage_count,
+                                m.current_weekly_total_count,
+                            ) else {
                                 continue;
                             };
                             cache::append_history(&v, "weekly", weekly_pct);
@@ -199,5 +201,42 @@ impl Provider for MiniMaxProvider {
                 UsageSnapshot::error(v, format!("请求失败: {e:?}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{usage_pct, ModelRemain};
+
+    #[test]
+    fn zero_remaining_means_fully_used() {
+        assert_eq!(usage_pct(Some(0.0), 0.0, 0.0), Some(100.0));
+    }
+
+    #[test]
+    fn full_remaining_means_unused() {
+        assert_eq!(usage_pct(Some(100.0), 50.0, 100.0), Some(0.0));
+    }
+
+    #[test]
+    fn missing_remaining_falls_back_to_counts() {
+        assert_eq!(usage_pct(None, 25.0, 100.0), Some(25.0));
+    }
+
+    #[test]
+    fn missing_remaining_and_total_has_no_metric() {
+        assert_eq!(usage_pct(None, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn deserialization_distinguishes_zero_from_missing() {
+        let with_zero: ModelRemain = serde_json::from_value(serde_json::json!({
+            "current_interval_remaining_percent": 0
+        }))
+        .unwrap();
+        let missing: ModelRemain = serde_json::from_value(serde_json::json!({})).unwrap();
+
+        assert_eq!(with_zero.current_interval_remaining_percent, Some(0.0));
+        assert_eq!(missing.current_interval_remaining_percent, None);
     }
 }

@@ -1,26 +1,33 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore } from "../store";
 import { VENDOR_ORDER, VENDOR_META } from "../types";
-import type { Vendor } from "../types";
+import type { ConfigChange, Vendor } from "../types";
 import { Logo } from "./Logo";
 import { Eye, EyeOff, Info } from "lucide-react";
 import {
   saveApiKey,
   deleteApiKey,
   hasApiKey,
-  getApiKey,
-  saveConfig,
+  getConfig,
+  flushWindowState,
+  updateConfig,
   checkOauthStatus,
   startUsageSync,
   saveUsageToken,
   clearUsageToken,
   hasUsageToken,
   onUsageTokenCaptured,
+  onUsageTokenCaptureFailed,
   onUsageSyncEnded,
 } from "../tauri-bridge";
 
 async function closeWindow() {
+  try {
+    await flushWindowState();
+  } catch (error) {
+    console.error("flushWindowState failed:", error);
+  }
   await getCurrentWindow().hide();
 }
 async function minimizeWindow() {
@@ -32,13 +39,17 @@ export function SettingsPanel() {
   const view = useStore((s) => s.view);
   const toggleVendor = useStore((s) => s.toggleVendor);
   const setMinimaxRegion = useStore((s) => s.setMinimaxRegion);
+  const setZaiRegion = useStore((s) => s.setZaiRegion);
   const setGlobalInterval = useStore((s) => s.setGlobalInterval);
+  const setAlertRemainingThreshold = useStore(
+    (s) => s.setAlertRemainingThreshold
+  );
   const setTheme = useStore((s) => s.setTheme);
+  const setConfig = useStore((s) => s.setConfig);
   const setView = useStore((s) => s.setView);
 
   const [inputVals, setInputVals] = useState<Record<Vendor, string>>({} as Record<Vendor, string>);
   const [keyState, setKeyState] = useState<Record<string, boolean>>({});
-  const [savedKeys, setSavedKeys] = useState<Record<string, string>>({});
   const [keyVisible, setKeyVisible] = useState<Record<string, boolean>>({});
   const [editingKey, setEditingKey] = useState<Record<string, boolean>>({});
   const [oauth, setOauth] = useState<Record<string, boolean>>({});
@@ -47,23 +58,26 @@ export function SettingsPanel() {
   const [usageTokenInput, setUsageTokenInput] = useState("");
   const [syncLoading, setSyncLoading] = useState(false);
   const [syncStatus, setSyncStatus] = useState("");
+  const [savingKey, setSavingKey] = useState<Record<string, boolean>>({});
+  const [tokenSaving, setTokenSaving] = useState(false);
+  const [configSaveState, setConfigSaveState] = useState<
+    "idle" | "saving" | "saved" | "error"
+  >("idle");
+  const [configSaveError, setConfigSaveError] = useState("");
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveVersionRef = useRef(0);
+  const lastConfigChangeRef = useRef<ConfigChange | null>(null);
 
   useEffect(() => {
     if (view !== "settings") return;
     (async () => {
       const st: Record<string, boolean> = {};
-      const keys: Record<string, string> = {};
       for (const v of VENDOR_ORDER) {
         if (VENDOR_META[v].needs_key) {
           st[v] = await hasApiKey(v);
-          if (st[v]) {
-            const k = await getApiKey(v);
-            if (k) keys[v] = k;
-          }
         }
       }
       setKeyState(st);
-      setSavedKeys(keys);
       setOauth(await checkOauthStatus());
       setHasUsageTok(await hasUsageToken());
     })();
@@ -73,25 +87,59 @@ export function SettingsPanel() {
     const unCaptured = onUsageTokenCaptured(() => {
       setHasUsageTok(true);
       setSyncLoading(false);
-      setSyncStatus("Token captured");
+      setSyncStatus("同步成功");
     });
     const unEnded = onUsageSyncEnded(() => {
       setSyncLoading(false);
-      setSyncStatus("Window closed");
+      setSyncStatus((status) => status || "同步窗口已关闭");
+    });
+    const unFailed = onUsageTokenCaptureFailed((message) => {
+      setSyncLoading(false);
+      setSyncStatus(`同步失败：${message}`);
     });
     return () => {
       unCaptured.then((f) => f());
       unEnded.then((f) => f());
+      unFailed.then((f) => f());
     };
   }, []);
 
+  function persistConfig(change: ConfigChange) {
+    lastConfigChangeRef.current = change;
+    const version = ++saveVersionRef.current;
+    setConfigSaveState("saving");
+    setConfigSaveError("");
+    saveQueueRef.current = saveQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const saved = await updateConfig(change);
+          if (version === saveVersionRef.current) {
+            setConfig(saved);
+            setConfigSaveState("saved");
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            setConfig(await getConfig());
+          } catch {
+            // 保留当前乐观状态；错误提示提供重试信号。
+          }
+          if (version === saveVersionRef.current) {
+            setConfigSaveState("error");
+            setConfigSaveError(message);
+          }
+        }
+      });
+  }
+
   async function handleSaveKey(v: Vendor) {
     const val = inputVals[v]?.trim();
-    if (!val) return;
+    if (!val || savingKey[v]) return;
+    setSavingKey((state) => ({ ...state, [v]: true }));
     try {
       await saveApiKey(v, val);
       setKeyState((s) => ({ ...s, [v]: true }));
-      setSavedKeys((s) => ({ ...s, [v]: val }));
       setInputVals((s) => ({ ...s, [v]: "" }));
       setEditingKey((s) => ({ ...s, [v]: false }));
       setKeyVisible((s) => ({ ...s, [v]: false }));
@@ -100,17 +148,24 @@ export function SettingsPanel() {
       const msg = e instanceof Error ? e.message : String(e);
       alert(`保存失败：${msg}\n\n请检查 %APPDATA%\\LLMUsageMonitor\\app.log 中的详细错误。`);
       console.error("saveApiKey failed:", e);
+    } finally {
+      setSavingKey((state) => ({ ...state, [v]: false }));
     }
   }
 
   async function handleDeleteKey(v: Vendor) {
-    await deleteApiKey(v);
-    setKeyState((s) => { const n = { ...s }; delete n[v]; return n; });
-    setSavedKeys((s) => { const n = { ...s }; delete n[v]; return n; });
-    setInputVals((s) => { const n = { ...s }; delete n[v]; return n; });
-    setKeyVisible((s) => { const n = { ...s }; delete n[v]; return n; });
-    setEditingKey((s) => { const n = { ...s }; delete n[v]; return n; });
-    flash();
+    if (savingKey[v]) return;
+    setSavingKey((state) => ({ ...state, [v]: true }));
+    try {
+      await deleteApiKey(v);
+      setKeyState((s) => { const n = { ...s }; delete n[v]; return n; });
+      setInputVals((s) => { const n = { ...s }; delete n[v]; return n; });
+      setKeyVisible((s) => { const n = { ...s }; delete n[v]; return n; });
+      setEditingKey((s) => { const n = { ...s }; delete n[v]; return n; });
+      flash();
+    } finally {
+      setSavingKey((state) => ({ ...state, [v]: false }));
+    }
   }
 
   async function handleStartUsageSync() {
@@ -129,7 +184,8 @@ export function SettingsPanel() {
 
   async function handleSaveUsageToken() {
     const token = usageTokenInput.trim();
-    if (!token) return;
+    if (!token || tokenSaving) return;
+    setTokenSaving(true);
     try {
       await saveUsageToken(token);
       setHasUsageTok(true);
@@ -137,6 +193,8 @@ export function SettingsPanel() {
       flash();
     } catch (e) {
       alert(`保存失败: ${e}`);
+    } finally {
+      setTokenSaving(false);
     }
   }
 
@@ -148,8 +206,7 @@ export function SettingsPanel() {
 
   function handleThemeChange(t: "dark" | "light" | "system") {
     setTheme(t);
-    const cfg = useStore.getState().config;
-    void saveConfig({ ...cfg, theme: t });
+    persistConfig({ type: "theme", value: t });
   }
 
   function flash() {
@@ -157,19 +214,15 @@ export function SettingsPanel() {
     setTimeout(() => setSavedFlash(false), 1200);
   }
 
-  async function handleSaveAll() {
-    await saveConfig(config);
-    flash();
+  function handleToggleVendor(v: Vendor, enabled: boolean) {
+    toggleVendor(v, enabled);
+    persistConfig({ type: "vendor_enabled", vendor: v, enabled });
   }
 
-  async function handleToggleVendor(v: Vendor, enabled: boolean) {
-    toggleVendor(v, enabled);
-    const latest = useStore.getState().config;
-    try {
-      await saveConfig(latest);
-    } catch (e) {
-      console.error("saveConfig after toggle failed:", e);
-    }
+  function cancelKeyEdit(v: Vendor) {
+    setEditingKey((state) => ({ ...state, [v]: false }));
+    setInputVals((state) => ({ ...state, [v]: "" }));
+    setKeyVisible((state) => ({ ...state, [v]: false }));
   }
 
   return (
@@ -199,14 +252,39 @@ export function SettingsPanel() {
       <div className="settings-body">
         <div className="settings-head">
           <h2>设置</h2>
-          <button className="btn-save" onClick={handleSaveAll}>保存配置</button>
+          {configSaveState === "error" ? (
+            <button
+              className="settings-save-state error"
+              type="button"
+              title={configSaveError}
+              onClick={() => {
+                if (lastConfigChangeRef.current) {
+                  persistConfig(lastConfigChangeRef.current);
+                }
+              }}
+            >
+              保存失败，重试
+            </button>
+          ) : (
+            <div className={`settings-save-state ${configSaveState}`} role="status">
+              {configSaveState === "saving" && "保存中…"}
+              {configSaveState === "saved" && "已保存"}
+            </div>
+          )}
         </div>
 
         <div className="setting-section">
           <div className="section-title">通用</div>
           <div className="setting-row">
             <label>刷新间隔</label>
-            <select value={config.global_interval_sec} onChange={(e) => setGlobalInterval(Number(e.target.value))}>
+            <select
+              value={config.global_interval_sec}
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                setGlobalInterval(value);
+                persistConfig({ type: "global_interval", value });
+              }}
+            >
               <option value={120}>2 分钟</option>
               <option value={300}>5 分钟（推荐）</option>
               <option value={600}>10 分钟</option>
@@ -219,6 +297,26 @@ export function SettingsPanel() {
               <option value="dark">深色</option>
               <option value="light">浅色</option>
               <option value="system">跟随系统</option>
+            </select>
+          </div>
+          <div className="setting-row">
+            <label htmlFor="alert-threshold">剩余额度提醒</label>
+            <select
+              id="alert-threshold"
+              value={config.alert_remaining_threshold}
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                setAlertRemainingThreshold(value);
+                persistConfig({
+                  type: "alert_remaining_threshold",
+                  value,
+                });
+              }}
+            >
+              <option value={25}>25%</option>
+              <option value={20}>20%</option>
+              <option value={15}>15%</option>
+              <option value={10}>10%</option>
             </select>
           </div>
         </div>
@@ -256,27 +354,29 @@ export function SettingsPanel() {
                           <>
                             <div className="key-row-input-wrap">
                               <input
-                                type={keyVisible[v] ? "text" : "password"}
-                                value={savedKeys[v] ?? ""}
+                                type="text"
+                                value="••••••••••••"
                                 readOnly
+                                aria-label={`${meta.label} API Key 已保存`}
                               />
-                              <button
-                                className="eye-btn"
-                                onClick={() => setKeyVisible((s) => ({ ...s, [v]: !s[v] }))}
-                              >
-                                {keyVisible[v] ? <EyeOff size={14} /> : <Eye size={14} />}
-                              </button>
                             </div>
                             <button
                               className="btn-mini"
                               onClick={() => {
                                 setEditingKey((s) => ({ ...s, [v]: true }));
-                                setInputVals((s) => ({ ...s, [v]: savedKeys[v] ?? "" }));
+                                setInputVals((s) => ({ ...s, [v]: "" }));
+                                setKeyVisible((s) => ({ ...s, [v]: false }));
                               }}
                             >
                               修改
                             </button>
-                            <button className="btn-mini danger" onClick={() => handleDeleteKey(v)}>清除</button>
+                            <button
+                              className="btn-mini danger"
+                              onClick={() => handleDeleteKey(v)}
+                              disabled={savingKey[v]}
+                            >
+                              {savingKey[v] ? "处理中…" : "清除"}
+                            </button>
                           </>
                         ) : (
                           <>
@@ -286,6 +386,15 @@ export function SettingsPanel() {
                                 placeholder={meta.key_hint}
                                 value={inputVals[v] ?? ""}
                                 onChange={(e) => setInputVals((s) => ({ ...s, [v]: e.target.value }))}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault();
+                                    void handleSaveKey(v);
+                                  } else if (event.key === "Escape" && keyState[v]) {
+                                    event.preventDefault();
+                                    cancelKeyEdit(v);
+                                  }
+                                }}
                               />
                               {inputVals[v] && (
                                 <button
@@ -299,17 +408,17 @@ export function SettingsPanel() {
                             <button
                               className="btn-mini"
                               onClick={() => handleSaveKey(v)}
-                              disabled={!inputVals[v]?.trim()}
+                              disabled={!inputVals[v]?.trim() || savingKey[v]}
                             >
-                              存入
+                              {savingKey[v] ? "保存中…" : "存入"}
                             </button>
                             {keyState[v] && (
                               <button
                                 className="btn-mini"
                                 onClick={() => {
-                                  setEditingKey((s) => ({ ...s, [v]: false }));
-                                  setInputVals((s) => ({ ...s, [v]: "" }));
+                                  cancelKeyEdit(v);
                                 }}
+                                disabled={savingKey[v]}
                               >
                                 取消
                               </button>
@@ -345,10 +454,31 @@ export function SettingsPanel() {
                         <label>区域</label>
                         <select
                           value={vc.minimax_region ?? "cn"}
-                          onChange={(e) => setMinimaxRegion(e.target.value as "cn" | "global")}
+                          onChange={(e) => {
+                            const value = e.target.value as "cn" | "global";
+                            setMinimaxRegion(value);
+                            persistConfig({ type: "minimax_region", value });
+                          }}
                         >
                           <option value="cn">国内（minimaxi.com）</option>
                           <option value="global">海外（minimax.io）</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {v === "zai" && (
+                      <div className="setting-row inline">
+                        <label>区域</label>
+                        <select
+                          value={vc.zai_region ?? "global"}
+                          onChange={(e) => {
+                            const value = e.target.value as "cn" | "global";
+                            setZaiRegion(value);
+                            persistConfig({ type: "zai_region", value });
+                          }}
+                        >
+                          <option value="cn">国内（open.bigmodel.cn）</option>
+                          <option value="global">海外（api.z.ai）</option>
                         </select>
                       </div>
                     )}
@@ -374,8 +504,22 @@ export function SettingsPanel() {
                             placeholder="手动粘贴 usage_token"
                             value={usageTokenInput}
                             onChange={(e) => setUsageTokenInput(e.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                void handleSaveUsageToken();
+                              } else if (event.key === "Escape") {
+                                setUsageTokenInput("");
+                              }
+                            }}
                           />
-                          <button className="btn-mini" onClick={handleSaveUsageToken} disabled={!usageTokenInput.trim()}>存入</button>
+                          <button
+                            className="btn-mini"
+                            onClick={handleSaveUsageToken}
+                            disabled={!usageTokenInput.trim() || tokenSaving}
+                          >
+                            {tokenSaving ? "验证中…" : "存入"}
+                          </button>
                           {hasUsageTok && (
                             <button className="btn-mini danger" onClick={handleClearUsageToken}>清除</button>
                           )}

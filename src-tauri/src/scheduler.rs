@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cache;
-use crate::config::{effective_interval, load_config};
+use crate::config::{effective_interval, AppConfig, ConfigStore};
 use crate::models::{MetricKind, Status, UsageSnapshot, Vendor};
 use crate::providers::{
     anthropic::AnthropicProvider, copilot::CopilotProvider, deepseek::DeepSeekProvider,
@@ -14,35 +14,42 @@ use crate::providers::{
     openai::OpenAiProvider, openrouter::OpenRouterProvider, zai::ZaiProvider, Provider,
 };
 
-/// 告警阈值（百分比）
-const ALERT_THRESHOLD: f64 = 80.0;
+fn should_trigger_alert(used_pct: f64, remaining_threshold: f64) -> bool {
+    (100.0 - used_pct).clamp(0.0, 100.0) <= remaining_threshold
+}
 
-/// 检查快照中的百分比指标，超过阈值时发送通知（带去重，避免每次轮询都弹）
-async fn check_and_alert(app: &AppHandle, snap: &UsageSnapshot, alerted: &AlertState) {
+/// 检查百分比配额的剩余额度，并在低于用户阈值时发送一次通知。
+async fn check_and_alert<R: Runtime>(
+    app: &AppHandle<R>,
+    snap: &UsageSnapshot,
+    alerted: &AlertState,
+) {
     use tauri_plugin_notification::NotificationExt;
+    let threshold = app
+        .try_state::<std::sync::Arc<ConfigStore>>()
+        .map(|store| store.get().alert_remaining_threshold)
+        .unwrap_or(20.0);
     for m in &snap.metrics {
         if let MetricKind::Percentage { used_pct } = &m.kind {
             let key = format!("{:?}_{}", snap.vendor, m.key);
-            if *used_pct >= ALERT_THRESHOLD {
-                // 仅在该指标首次越过阈值（或重置后重新越过）时告警
-                if alerted.should_alert(&key, *used_pct).await {
-                    let pct = used_pct.round() as i32;
+            let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
+            if should_trigger_alert(*used_pct, threshold) {
+                if alerted.should_alert(&key).await {
+                    let pct = remaining.round() as i32;
                     let _ = app
                         .notification()
                         .builder()
-                        .title(format!("{} 用量告警", snap.label))
-                        .body(format!("{} 已达 {}%，请关注用量", m.display_name, pct))
+                        .title(format!("{} 额度提醒", snap.label))
+                        .body(format!("{} 仅剩 {}%，请关注额度", m.display_name, pct))
                         .show();
                 }
             } else {
-                // 用量回落到阈值以下，清除告警标记，下次再越过时会重新告警
                 alerted.clear(&key).await;
             }
         }
     }
 }
 
-/// 构造某厂商的 provider 实例
 fn make_provider(v: Vendor) -> Box<dyn Provider> {
     match v {
         Vendor::Anthropic => Box::new(AnthropicProvider),
@@ -57,199 +64,339 @@ fn make_provider(v: Vendor) -> Box<dyn Provider> {
     }
 }
 
-/// 告警去重状态：记录每个指标上次告警时的百分比，避免重复弹窗
 #[derive(Default)]
 pub struct AlertState {
-    last_alerted: Mutex<HashMap<String, f64>>,
+    alerted: Mutex<HashSet<String>>,
 }
 
 impl AlertState {
-    /// 是否应告警：仅当该指标此前未告警，或告警后回落又重新越过阈值
-    pub async fn should_alert(&self, key: &str, pct: f64) -> bool {
-        let mut guard = self.last_alerted.lock().await;
-        if let Some(prev) = guard.get(key) {
-            // 已告警过且仍在上次水平附近（±2%），不重复
-            if (pct - prev).abs() < 2.0 {
-                return false;
-            }
+    pub async fn should_alert(&self, key: &str) -> bool {
+        let mut guard = self.alerted.lock().await;
+        if guard.contains(key) {
+            return false;
         }
-        guard.insert(key.to_string(), pct);
+        guard.insert(key.to_string());
         true
     }
+
     pub async fn clear(&self, key: &str) {
-        let mut guard = self.last_alerted.lock().await;
+        let mut guard = self.alerted.lock().await;
         guard.remove(key);
     }
 }
 
-/// 调度器：为每个已启用厂商维持一个独立的轮询任务
+/// 实时请求失败时保留缓存数据与原始更新时间，同时附上本次失败原因。
+fn mark_cached_error(mut cached: UsageSnapshot, error: Option<String>) -> UsageSnapshot {
+    cached.status = Status::Stale;
+    cached.error = error.or_else(|| Some("实时更新失败".into()));
+    cached
+}
+
+fn cached_with_error(vendor: &Vendor, error: Option<String>) -> Option<UsageSnapshot> {
+    cache::read_cache(vendor).map(|cached| mark_cached_error(cached, error))
+}
+
+enum FlightEntry {
+    Leader(OwnedMutexGuard<()>),
+    Follower(OwnedMutexGuard<()>),
+}
+
+async fn enter_flight(lock: Arc<Mutex<()>>) -> FlightEntry {
+    match lock.clone().try_lock_owned() {
+        Ok(guard) => FlightEntry::Leader(guard),
+        Err(_) => FlightEntry::Follower(lock.lock_owned().await),
+    }
+}
+
+async fn perform_refresh<R: Runtime>(
+    app: &AppHandle<R>,
+    alerted: &AlertState,
+    vendor: Vendor,
+) -> UsageSnapshot {
+    log::info!("[{vendor:?}] fetch 开始");
+    let snap = make_provider(vendor).fetch().await;
+    log::info!(
+        "[{vendor:?}] fetch 结束 status={:?} metrics={} err={:?}",
+        snap.status,
+        snap.metrics.len(),
+        snap.error
+    );
+
+    let final_snap = match snap.status {
+        Status::Ok => {
+            cache::write_cache(&snap);
+            check_and_alert(app, &snap, alerted).await;
+            snap
+        }
+        Status::Error => {
+            if let Some(cached) = cached_with_error(&vendor, snap.error.clone()) {
+                log::info!("[{vendor:?}] 拉取失败，回退缓存并保留错误原因");
+                cached
+            } else {
+                log::warn!("[{vendor:?}] 拉取失败且无缓存可回退");
+                snap
+            }
+        }
+        _ => snap,
+    };
+
+    let _ = app.emit("usage-update", &final_snap);
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        state.set_snapshot(final_snap.clone());
+    }
+    final_snap
+}
+
+/// 调度器：每个厂商拥有独立 single-flight 锁，不同厂商可并行。
 pub struct Scheduler {
     handles: Arc<Mutex<HashMap<Vendor, JoinHandle<()>>>>,
+    flight_locks: HashMap<Vendor, Arc<Mutex<()>>>,
     alerted: Arc<AlertState>,
 }
 
 impl Scheduler {
     pub fn new() -> Self {
+        let flight_locks = Vendor::all()
+            .iter()
+            .copied()
+            .map(|vendor| (vendor, Arc::new(Mutex::new(()))))
+            .collect();
         Self {
             handles: Arc::new(Mutex::new(HashMap::new())),
+            flight_locks,
             alerted: Arc::new(AlertState::default()),
         }
     }
 
-    /// 根据当前配置启动/重启所有轮询任务
-    pub async fn restart(&self, app: AppHandle) {
+    fn flight_lock(&self, vendor: Vendor) -> Arc<Mutex<()>> {
+        self.flight_locks
+            .get(&vendor)
+            .expect("all vendors must have a flight lock")
+            .clone()
+    }
+
+    /// 同一厂商已有请求时，等待该请求完成并复用其最新快照。
+    async fn refresh_single_flight<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        vendor: Vendor,
+    ) -> UsageSnapshot {
+        let lock = self.flight_lock(vendor);
+        match enter_flight(lock).await {
+            FlightEntry::Leader(_guard) => perform_refresh(&app, &self.alerted, vendor).await,
+            FlightEntry::Follower(_guard) => {
+                log::info!("[{vendor:?}] 已有请求进行中，等待并复用结果");
+                app.try_state::<crate::AppState>()
+                    .and_then(|state| state.get_snapshot(vendor))
+                    .unwrap_or_else(|| {
+                        UsageSnapshot::error(vendor, "刷新已完成，但未能读取最新快照")
+                    })
+            }
+        }
+    }
+
+    fn spawn_vendor_task<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        vendor: Vendor,
+        interval: u64,
+        immediate: bool,
+    ) -> JoinHandle<()> {
+        let lock = self.flight_lock(vendor);
+        let alerted = self.alerted.clone();
+        tokio::spawn(async move {
+            if !immediate {
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            }
+            loop {
+                match enter_flight(lock.clone()).await {
+                    FlightEntry::Leader(_guard) => {
+                        perform_refresh(&app, &alerted, vendor).await;
+                    }
+                    FlightEntry::Follower(_guard) => {
+                        log::info!("[{vendor:?}] 轮询等待进行中的刷新");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            }
+        })
+    }
+
+    /// 根据配置重建全部轮询任务。
+    pub async fn restart<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        config: AppConfig,
+        immediate: bool,
+    ) {
         let mut handles = self.handles.lock().await;
-        // 停止旧任务
-        for (_, h) in handles.drain() {
-            h.abort();
+        for (_, handle) in handles.drain() {
+            handle.abort();
         }
 
-        let cfg = load_config();
-        // 收集已启用厂商，仅用于诊断日志
         let enabled_vendors: Vec<Vendor> = Vendor::all()
             .iter()
             .copied()
-            .filter(|v| cfg.vendors.get(v).map(|c| c.enabled).unwrap_or(false))
+            .filter(|vendor| {
+                config
+                    .vendors
+                    .get(vendor)
+                    .map(|vendor_config| vendor_config.enabled)
+                    .unwrap_or(false)
+            })
             .collect();
         log::info!(
             "scheduler.restart: 已启用 = {:?}, 全局间隔 = {}s",
             enabled_vendors,
-            cfg.global_interval_sec
+            config.global_interval_sec
         );
 
-        for v in Vendor::all() {
-            let enabled = cfg.vendors.get(v).map(|c| c.enabled).unwrap_or(false);
-            if !enabled {
-                continue;
-            }
-            let interval = effective_interval(&cfg, *v);
-            let app = app.clone();
-            let alerted = self.alerted.clone();
-            let provider = make_provider(*v);
-            let vendor = *v;
-            let h = tokio::spawn(async move {
-                loop {
-                    log::info!("[{vendor:?}] fetch 开始 (interval={interval}s)");
-                    let snap = provider.fetch().await;
-                    log::info!(
-                        "[{vendor:?}] fetch 结束 status={:?} metrics={} err={:?}",
-                        snap.status,
-                        snap.metrics.len(),
-                        snap.error
-                    );
-                    // 成功则写缓存；失败时尝试回退缓存
-                    let final_snap = match snap.status {
-                        Status::Ok => {
-                            cache::write_cache(&snap);
-                            // 用量告警检查
-                            check_and_alert(&app, &snap, &alerted).await;
-                            snap
-                        }
-                        Status::Error => {
-                            // 回退缓存，若无缓存则保留错误
-                            if let Some(cached) = cache::read_cache(&vendor) {
-                                log::info!("[{vendor:?}] 拉取失败，回退缓存");
-                                cached
-                            } else {
-                                log::warn!(
-                                    "[{vendor:?}] 拉取失败且无缓存可回退，保留错误快照"
-                                );
-                                snap
-                            }
-                        }
-                        _ => snap,
-                    };
-                    // 推送前端
-                    let _ = app.emit("usage-update", &final_snap);
-                    // 也写入内存状态（供 get_all_snapshots 命令读取）
-                    if let Some(state) = app.try_state::<crate::AppState>() {
-                        state.set_snapshot(final_snap);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-                }
-            });
-            handles.insert(*v, h);
+        for vendor in enabled_vendors {
+            let interval = effective_interval(&config, vendor);
+            let handle = self.spawn_vendor_task(app.clone(), vendor, interval, immediate);
+            handles.insert(vendor, handle);
         }
     }
 
-    /// 立即刷新所有已启用厂商（触发一次即时拉取，不打乱轮询节奏的下一轮）
-    pub async fn refresh_all(&self, app: AppHandle) {
-        let cfg = load_config();
-        log::info!("scheduler.refresh_all: 触发即时刷新");
-        for v in Vendor::all() {
-            let enabled = cfg.vendors.get(v).map(|c| c.enabled).unwrap_or(false);
-            if !enabled {
-                continue;
-            }
-            let app = app.clone();
-            let alerted = self.alerted.clone();
-            let provider = make_provider(*v);
-            let vendor = *v;
-            tokio::spawn(async move {
-                log::info!("[{vendor:?}] refresh_all fetch 开始");
-                let snap = provider.fetch().await;
-                log::info!(
-                    "[{vendor:?}] refresh_all fetch 结束 status={:?} metrics={} err={:?}",
-                    snap.status,
-                    snap.metrics.len(),
-                    snap.error
-                );
-                if vendor == Vendor::Openai {
-                    log::info!("[OpenAI DEBUG] final_snap status={:?} metrics={:?}", snap.status, snap.metrics.iter().map(|m| (&m.key, &m.kind)).collect::<Vec<_>>());
-                }
-                let final_snap = match snap.status {
-                    Status::Ok => {
-                        cache::write_cache(&snap);
-                        check_and_alert(&app, &snap, &alerted).await;
-                        snap
-                    }
-                    Status::Error => {
-                        if let Some(cached) = cache::read_cache(&vendor) {
-                            log::info!("[{vendor:?}] refresh_all 拉取失败，回退缓存");
-                            cached
-                        } else {
-                            snap
-                        }
-                    }
-                    _ => snap,
-                };
-                let _ = app.emit("usage-update", &final_snap);
-                if let Some(state) = app.try_state::<crate::AppState>() {
-                    state.set_snapshot(final_snap);
-                }
-            });
+    /// 新启用厂商：只启动该厂商并立即拉取一次。
+    pub async fn start_vendor<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        vendor: Vendor,
+        config: &AppConfig,
+    ) {
+        let interval = effective_interval(config, vendor);
+        let mut handles = self.handles.lock().await;
+        if let Some(handle) = handles.remove(&vendor) {
+            handle.abort();
+        }
+        handles.insert(
+            vendor,
+            self.spawn_vendor_task(app, vendor, interval, true),
+        );
+    }
+
+    /// 禁用厂商：只停止该厂商的轮询任务。
+    pub async fn stop_vendor(&self, vendor: Vendor) {
+        if let Some(handle) = self.handles.lock().await.remove(&vendor) {
+            handle.abort();
         }
     }
 
-    /// 立即刷新指定厂商（用于 usage_token 捕获后立即刷新 DeepSeek）
-    pub async fn refresh_vendor(&self, app: AppHandle, vendor: Vendor) {
-        let app = app.clone();
-        let alerted = self.alerted.clone();
-        let provider = make_provider(vendor);
-        let vendor_copy = vendor;
-        tokio::spawn(async move {
-            log::info!("[{vendor_copy:?}] refresh_vendor fetch 开始");
-            let snap = provider.fetch().await;
-            let final_snap = match snap.status {
-                Status::Ok => {
-                    cache::write_cache(&snap);
-                    check_and_alert(&app, &snap, &alerted).await;
-                    snap
-                }
-                Status::Error => {
-                    if let Some(cached) = cache::read_cache(&vendor_copy) {
-                        log::info!("[{vendor_copy:?}] refresh_vendor 拉取失败，回退缓存");
-                        cached
-                    } else {
-                        snap
+    /// 刷新间隔变化：重建计时任务，但首轮等待新间隔，避免保存即请求。
+    pub async fn reschedule<R: Runtime>(&self, app: AppHandle<R>, config: AppConfig) {
+        self.restart(app, config, false).await;
+    }
+
+    /// 并行刷新所有已启用厂商，并等待全部完成或复用已有请求的结果。
+    pub async fn refresh_all<R: Runtime>(&self, app: AppHandle<R>) {
+        let config = app
+            .try_state::<std::sync::Arc<ConfigStore>>()
+            .map(|store| store.get())
+            .unwrap_or_default();
+        let mut tasks = JoinSet::new();
+        for vendor in Vendor::all().iter().copied() {
+            let enabled = config
+                .vendors
+                .get(&vendor)
+                .map(|vendor_config| vendor_config.enabled)
+                .unwrap_or(false);
+            if !enabled {
+                continue;
+            }
+
+            let app = app.clone();
+            let lock = self.flight_lock(vendor);
+            let alerted = self.alerted.clone();
+            tasks.spawn(async move {
+                match enter_flight(lock).await {
+                    FlightEntry::Leader(_guard) => perform_refresh(&app, &alerted, vendor).await,
+                    FlightEntry::Follower(_guard) => {
+                        log::info!("[{vendor:?}] 全量刷新等待并复用进行中的请求");
+                        app.try_state::<crate::AppState>()
+                            .and_then(|state| state.get_snapshot(vendor))
+                            .unwrap_or_else(|| {
+                                UsageSnapshot::error(
+                                    vendor,
+                                    "刷新已完成，但未能读取最新快照",
+                                )
+                            })
                     }
                 }
-                _ => snap,
-            };
-            let _ = app.emit("usage-update", &final_snap);
-            if let Some(state) = app.try_state::<crate::AppState>() {
-                state.set_snapshot(final_snap);
+            });
+        }
+
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                log::error!("refresh_all task failed: {error}");
             }
+        }
+    }
+
+    /// 刷新指定厂商，并等待完成。
+    pub async fn refresh_vendor<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        vendor: Vendor,
+    ) -> UsageSnapshot {
+        self.refresh_single_flight(app, vendor).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{oneshot, Mutex};
+
+    use super::{enter_flight, mark_cached_error, should_trigger_alert, AlertState, FlightEntry};
+    use crate::models::{Status, UsageSnapshot, Vendor};
+
+    #[tokio::test]
+    async fn concurrent_call_waits_as_follower() {
+        let lock = Arc::new(Mutex::new(()));
+        let leader = enter_flight(lock.clone()).await;
+        assert!(matches!(leader, FlightEntry::Leader(_)));
+
+        let (tx, rx) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let entry = enter_flight(lock).await;
+            let _ = tx.send(matches!(entry, FlightEntry::Follower(_)));
         });
+
+        tokio::task::yield_now().await;
+        drop(leader);
+
+        assert!(rx.await.unwrap());
+        waiter.await.unwrap();
+    }
+
+    #[test]
+    fn stale_fallback_preserves_cache_time_and_attaches_error() {
+        let mut cached = UsageSnapshot::not_configured(Vendor::Minimax);
+        cached.last_updated = 1_700_000_000;
+        cached.status = Status::Ok;
+
+        let stale = mark_cached_error(cached, Some("HTTP 401".into()));
+
+        assert!(matches!(stale.status, Status::Stale));
+        assert_eq!(stale.last_updated, 1_700_000_000);
+        assert_eq!(stale.error.as_deref(), Some("HTTP 401"));
+    }
+
+    #[test]
+    fn remaining_threshold_uses_remaining_percentage() {
+        assert!(should_trigger_alert(80.0, 20.0));
+        assert!(should_trigger_alert(100.0, 20.0));
+        assert!(!should_trigger_alert(79.9, 20.0));
+    }
+
+    #[tokio::test]
+    async fn alert_is_sent_once_until_quota_recovers() {
+        let state = AlertState::default();
+        assert!(state.should_alert("openai_session").await);
+        assert!(!state.should_alert("openai_session").await);
+        state.clear("openai_session").await;
+        assert!(state.should_alert("openai_session").await);
     }
 }

@@ -75,6 +75,8 @@ export interface VendorConfig {
   enabled: boolean;
   // MiniMax 国内/海外域名选择
   minimax_region?: "cn" | "global";
+  // 智谱国内 / Z.AI 海外平台选择（两端账号与 API Key 不互通）
+  zai_region?: "cn" | "global";
   // 自定义刷新间隔（秒），0 表示用全局默认
   interval_override?: number;
 }
@@ -82,10 +84,19 @@ export interface VendorConfig {
 export interface AppConfig {
   vendors: Record<Vendor, VendorConfig>;
   global_interval_sec: number; // 默认 300
+  alert_remaining_threshold: number; // 剩余额度提醒阈值，默认 20%
   theme: "dark" | "light" | "system";
   /** 主页厂商卡片自定义排序（仅含已启用厂商）；缺省时用 VENDOR_ORDER */
   vendor_order?: Vendor[];
 }
+
+export type ConfigChange =
+  | { type: "theme"; value: "dark" | "light" | "system" }
+  | { type: "global_interval"; value: number }
+  | { type: "alert_remaining_threshold"; value: number }
+  | { type: "vendor_enabled"; vendor: Vendor; enabled: boolean }
+  | { type: "minimax_region"; value: "cn" | "global" }
+  | { type: "zai_region"; value: "cn" | "global" };
 
 export const VENDOR_META: Record<
   Vendor,
@@ -95,9 +106,9 @@ export const VENDOR_META: Record<
   openai: { label: "OpenAI Codex", brand_color: "#10A37F", logo: "openai", needs_key: false, key_hint: "读取 Codex CLI 登录态（~/.codex/auth.json）" },
   openrouter: { label: "OpenRouter", brand_color: "#8B5CF6", logo: "openrouter", needs_key: true, key_hint: "需 Management Key（sk-or-v1-...，创建时勾选 Management Key）才能查看每日用量" },
   deepseek: { label: "DeepSeek", brand_color: "#4D6BFE", logo: "deepseek", needs_key: true, key_hint: "API Key (sk-...) + 平台登录态（用量 Token）" },
-  zai: { label: "Z.AI (GLM)", brand_color: "#5B6CFF", logo: "zai", needs_key: true, key_hint: "逆向端点（实验性）", experimental: true },
+  zai: { label: "Z.AI (GLM)", brand_color: "#5B6CFF", logo: "zai", needs_key: true, key_hint: "国内 / 海外平台 Key 不通用", experimental: true },
   minimax: { label: "MiniMax", brand_color: "#FF4D4F", logo: "minimax", needs_key: true, key_hint: "国内 / 海外域名可配" },
-  kimi: { label: "Kimi", brand_color: "#1A1A1A", logo: "kimi", needs_key: true, key_hint: "sk-..." },
+  kimi: { label: "Kimi", brand_color: "#1A1A1A", logo: "kimi", needs_key: true, key_hint: "Kimi Coding Plan Key（sk-kimi-...）" },
   gemini: { label: "Gemini", brand_color: "#4DB6AC", logo: "gemini", needs_key: false, key_hint: "读取 Gemini CLI 登录态（运行 gemini 完成 Google 账号授权）" },
   copilot: { label: "GitHub Copilot", brand_color: "#238636", logo: "copilot", needs_key: true, key_hint: "GitHub PAT with copilot:status 权限" },
 };

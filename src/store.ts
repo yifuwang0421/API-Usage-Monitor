@@ -16,7 +16,9 @@ interface StoreState {
   setVendorOrder: (v: Vendor[]) => void;
   toggleVendor: (v: Vendor, enabled: boolean) => void;
   setMinimaxRegion: (r: "cn" | "global") => void;
+  setZaiRegion: (r: "cn" | "global") => void;
   setGlobalInterval: (sec: number) => void;
+  setAlertRemainingThreshold: (pct: number) => void;
   setTheme: (t: "dark" | "light" | "system") => void;
   setRefreshing: (b: boolean) => void;
   setView: (v: "dashboard" | "settings") => void;
@@ -28,10 +30,16 @@ function defaultConfig(): AppConfig {
     vendors[v] = {
       enabled: v === "anthropic" || v === "openai", // OAuth 类默认开
       minimax_region: v === "minimax" ? "cn" : undefined,
+      zai_region: v === "zai" ? "global" : undefined,
       interval_override: 0,
     };
   }
-  return { vendors, global_interval_sec: 300, theme: "dark" };
+  return {
+    vendors,
+    global_interval_sec: 300,
+    alert_remaining_threshold: 20,
+    theme: "dark",
+  };
 }
 
 export const useStore = create<StoreState>((set) => ({
@@ -58,6 +66,7 @@ export const useStore = create<StoreState>((set) => ({
         vendors[v] = {
           enabled: false,
           minimax_region: v === "minimax" ? "cn" : undefined,
+          zai_region: v === "zai" ? "global" : undefined,
           interval_override: 0,
         };
       }
@@ -65,7 +74,11 @@ export const useStore = create<StoreState>((set) => ({
     // 解析自定义排序：vendor_order 仅保留仍存在的厂商；缺失或为空则回退默认
     const saved = c.vendor_order?.filter((v) => VENDOR_META[v]);
     set({
-      config: { ...c, vendors },
+      config: {
+        ...c,
+        alert_remaining_threshold: c.alert_remaining_threshold ?? 20,
+        vendors,
+      },
       vendorOrder:
         saved && saved.length > 0 ? [...saved] : [...DEFAULT_VENDOR_ORDER],
     });
@@ -95,8 +108,24 @@ export const useStore = create<StoreState>((set) => ({
       },
     })),
 
+  setZaiRegion: (r) =>
+    set((st) => ({
+      config: {
+        ...st.config,
+        vendors: {
+          ...st.config.vendors,
+          zai: { ...st.config.vendors.zai, zai_region: r },
+        },
+      },
+    })),
+
   setGlobalInterval: (sec) =>
     set((st) => ({ config: { ...st.config, global_interval_sec: sec } })),
+
+  setAlertRemainingThreshold: (pct) =>
+    set((st) => ({
+      config: { ...st.config, alert_remaining_threshold: pct },
+    })),
 
   setTheme: (t) => set((st) => ({ config: { ...st.config, theme: t } })),
 

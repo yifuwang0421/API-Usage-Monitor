@@ -165,6 +165,55 @@
   gap: 4px;
 }
 .status-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
+.status-info {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--warn);
+  cursor: help;
+  outline: none;
+}
+.status-info:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--warn) 58%, transparent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.status-info-tip {
+  position: absolute;
+  left: -8px;
+  top: calc(100% + 7px);
+  width: 240px;
+  padding: 8px 10px;
+  background: var(--tooltip-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-sm);
+  color: var(--text-dim);
+  font-size: 10px;
+  line-height: 1.45;
+  z-index: 30;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-2px);
+  transition: opacity 0.12s, transform 0.12s, visibility 0.12s;
+  pointer-events: none;
+}
+.status-info:hover .status-info-tip,
+.status-info:focus .status-info-tip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+.status-info-title {
+  display: block;
+  color: var(--text);
+  font-weight: 600;
+}
+.status-info-error {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
 
 .card-time { font-size: 10.5px; color: var(--text-faint); font-weight: 500; }
 
@@ -270,6 +319,7 @@
 }
 .ds-metric-label { font-size: 10.5px; color: var(--text-faint); margin-bottom: 4px; font-weight: 520; letter-spacing: 0; }
 .ds-metric-value { font-size: 20px; font-weight: 720; letter-spacing: 0; color: var(--text); line-height: 1.12; }
+.ds-metric-value.is-empty { color: var(--text-faint); font-weight: 600; }
 
 .ds-daily-chart {
   background: color-mix(in srgb, var(--bg-elev) 72%, transparent);
@@ -279,6 +329,13 @@
   min-height: 196px;
 }
 .ds-chart-title { font-size: 10.5px; color: var(--text-dim); margin-bottom: 4px; padding: 0 2px; font-weight: 560; letter-spacing: 0; }
+.ds-chart-empty {
+  min-height: 164px;
+  display: grid;
+  place-items: center;
+  color: var(--text-faint);
+  font-size: 11px;
+}
 
 /* ═══════════════════════════════════════════
    OPENAI / MINIMAX QUOTA CARDS (Donut Rings)
@@ -324,6 +381,23 @@
   border-bottom: 1px solid var(--border);
 }
 .settings-head h2 { font-size: 14px; font-weight: 650; color: var(--text); letter-spacing: 0; }
+.settings-save-state {
+  min-width: 48px;
+  text-align: right;
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+.settings-save-state.saving { color: var(--text-dim); }
+.settings-save-state.saved { color: var(--ok); }
+.settings-save-state.error { color: var(--err); cursor: help; }
+.settings-save-state.error {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  cursor: pointer;
+}
+.settings-save-state.error:hover { text-decoration: underline; }
 .btn-back { font-size: 12px; color: var(--text-dim); }
 .btn-back:hover { color: var(--text); }
 .btn-save { font-size: 12px; color: var(--accent); font-weight: 500; }
@@ -633,6 +707,11 @@
 
 .sort-list { display: flex; flex-direction: column; gap: 3px; max-height: 50vh; overflow-y: auto; padding-right: 2px; }
 .sort-row {
+  width: 100%;
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -645,6 +724,10 @@
   user-select: none;
 }
 .sort-row:hover { background: var(--accent-light); }
+.sort-row:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 58%, transparent);
+  outline-offset: 1px;
+}
 .sort-row.dragging { opacity: 0.45; cursor: grabbing; }
 .sort-row.drop-target { border-color: var(--accent); background: var(--accent-light); }
 .sort-handle { display: flex; color: var(--text-faint); flex-shrink: 0; }
@@ -653,5 +736,26 @@
 .sort-name { font-size: 13px; font-weight: 500; color: var(--text); flex: 1; min-width: 0; }
 .sort-empty { font-size: 11px; color: var(--text-faint); text-align: center; padding: 16px 0; }
 
+.sort-error {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--err) 8%, transparent);
+  color: var(--err);
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .sort-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; }
+.sort-footer-actions { display: flex; align-items: center; gap: 6px; }
 .sort-done { padding: 6px 16px; font-size: 12px; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
